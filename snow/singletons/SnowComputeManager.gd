@@ -48,18 +48,20 @@ var displayed_mip_views : Array[RID] = []
 ## mip_uniform_sets[i] downsamples mip i into mip i + 1. Built once, since the views never change.
 var mip_uniform_sets : Array[RID] = []
 
-const ATLAS_RESOLUTION : int = 2048 # keep whatever value you are using now
-const SECT_RESOLUTION  : int = 128
+## Square atlas side in pixels. Set snow/atlas_resolution before startup (2048 or 4096).
+var atlas_resolution: int = 4096 if ProjectSettings.get_setting("snow/atlas_resolution", 2048) == 4096 else 2048
 const MIP_LEVELS : int = 7
 ## Compression uses max blending.
 const OP_MAX_COMPRESS : int = 0
 ## Snow addition uses Accumulative blending.
 const OP_ACCUMULATE : int = 1
 ## Frames the smoothing and mip passes keep running after the last change, so the display can converge.
-## Raise it if the displayed snow stops short of the atlas, lower it to save more GPU time.
+## The final pass copies the target exactly before R8 quantization.
 const SETTLE_FRAMES : int = 3
 
+## Ordered writes drained into one storage buffer each active frame.
 var pending_stamps: Array[Dictionary] = []
+## Remaining display updates including the final exact conversion.
 var settle_frames_left : int = 0
 
 var smoothing_speed : float = 0.4
@@ -83,7 +85,6 @@ func _ready() -> void:
 	_compile_ambient_shader()
 	_create_atlas()
 	_create_displayed_atlas()
-	_create_noise_image()
 	_create_ambient_uniform_set()
 
 ## Returns the texture the snow material should sample.
@@ -117,42 +118,25 @@ func _compile_ambient_shader() -> void:
 
 ## Sets up the source atlas as a black R32F texture. Also safe to call again to reset the snow.
 func _create_atlas(initial_value: float = 0.0) -> void:
-	# Free uniform sets that reference the old atlas BEFORE freeing the atlas itself.
-	if ambient_uniform_set.is_valid():
-		rd.free_rid(ambient_uniform_set)
-		ambient_uniform_set = RID()
-	if smoothing_uniform_set.is_valid():
-		rd.free_rid(smoothing_uniform_set)
-		smoothing_uniform_set = RID()
-	if atlas_texture.is_valid():
-		rd.free_rid(atlas_texture)
+	# Resets reuse the same texture, wrapper and uniform sets.
+	if not atlas_texture.is_valid():
+		var fmt := RDTextureFormat.new()
+		fmt.width = atlas_resolution
+		fmt.height = atlas_resolution
+		fmt.format = RenderingDevice.DATA_FORMAT_R32_SFLOAT
+		fmt.usage_bits = (
+			RenderingDevice.TEXTURE_USAGE_STORAGE_BIT
+			| RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+			| RenderingDevice.TEXTURE_USAGE_CAN_UPDATE_BIT
+			| RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT
+		)
 
-	var fmt := RDTextureFormat.new()
-	fmt.width = ATLAS_RESOLUTION
-	fmt.height = ATLAS_RESOLUTION
-	fmt.format = RenderingDevice.DATA_FORMAT_R32_SFLOAT
-	fmt.usage_bits = (
-		RenderingDevice.TEXTURE_USAGE_STORAGE_BIT
-		| RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
-		| RenderingDevice.TEXTURE_USAGE_CAN_UPDATE_BIT
-	)
-
-	var view := RDTextureView.new()
-	atlas_texture = rd.texture_create(fmt, view)
-	atlas_texture_wrapper.texture_rd_rid = atlas_texture
-	var initial_data := PackedByteArray()
-	initial_data.resize(ATLAS_RESOLUTION * ATLAS_RESOLUTION * 4) # 4 bytes/pixel. resize() already zero-fills.
-	if initial_value != 0.0:
-		for i in range(0, initial_data.size(), 4):
-			initial_data.encode_float(i, initial_value)
-
-	rd.texture_update(atlas_texture, 0, initial_data)
-
-	# Rebuild everything that references the new atlas.
-	if noise_image_rd.is_valid() and ambient_shader.is_valid():
-		_create_ambient_uniform_set()
-	if displayed_atlas_texture.is_valid():
-		_create_smoothing_uniform_set()
+		var view := RDTextureView.new()
+		atlas_texture = rd.texture_create(fmt, view)
+		atlas_texture_wrapper.texture_rd_rid = atlas_texture
+	# Clear on the device to avoid encoding millions of floats during match resets.
+	rd.texture_clear(atlas_texture, Color(initial_value, 0, 0), 0, 1, 0, 1)
+	pending_stamps.clear()
 
 	# The display must catch up with the new atlas contents.
 	settle_frames_left = SETTLE_FRAMES
@@ -160,8 +144,8 @@ func _create_atlas(initial_value: float = 0.0) -> void:
 ## Sets up the 8-bit mipmapped texture the material samples. Created once.
 func _create_displayed_atlas() -> void:
 	var fmt := RDTextureFormat.new()
-	fmt.width = ATLAS_RESOLUTION
-	fmt.height = ATLAS_RESOLUTION
+	fmt.width = atlas_resolution
+	fmt.height = atlas_resolution
 	fmt.format = RenderingDevice.DATA_FORMAT_R8_UNORM
 	fmt.set_mipmaps(MIP_LEVELS)
 	fmt.usage_bits = (
@@ -179,7 +163,7 @@ func _create_displayed_atlas() -> void:
 
 	var total_size : int = 0
 	for mip in MIP_LEVELS:
-		var resolution : int = ATLAS_RESOLUTION >> mip
+		var resolution : int = atlas_resolution >> mip
 		total_size += resolution * resolution
 
 	var initial_data := PackedByteArray()
@@ -250,8 +234,8 @@ func _create_smoothing_uniform_set() -> void:
 
 func _create_noise_image() -> void:
 	var fmt: RDTextureFormat = RDTextureFormat.new()
-	fmt.width = ATLAS_RESOLUTION
-	fmt.height = ATLAS_RESOLUTION
+	fmt.width = atlas_resolution
+	fmt.height = atlas_resolution
 	fmt.format = RenderingDevice.DATA_FORMAT_R32_SFLOAT
 	fmt.usage_bits = (
 		RenderingDevice.TEXTURE_USAGE_STORAGE_BIT
@@ -274,13 +258,8 @@ func _create_ambient_uniform_set() -> void:
 	atlas_uniform_local.binding = 0
 	atlas_uniform_local.add_id(atlas_texture)
 
-	var noise_uniform_local := RDUniform.new()
-	noise_uniform_local.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
-	noise_uniform_local.binding = 1
-	noise_uniform_local.add_id(noise_image_rd)
-
 	ambient_uniform_set = rd.uniform_set_create(
-		[atlas_uniform_local, noise_uniform_local],
+		[atlas_uniform_local],
 		ambient_shader,
 		0
 	)
@@ -298,7 +277,7 @@ func _generate_atlas_mipmaps() -> void:
 		rd.compute_list_bind_uniform_set(list, mip_uniform_sets[mip - 1], 0)
 
 		@warning_ignore("integer_division")
-		var groups: int = (ATLAS_RESOLUTION >> mip) / 8
+		var groups: int = (atlas_resolution >> mip) / 8
 		rd.compute_list_dispatch(list, groups, groups, 1)
 
 		# Make the destination mip visible to the next dispatch.
@@ -307,6 +286,9 @@ func _generate_atlas_mipmaps() -> void:
 	rd.compute_list_end()
 
 func generate_noise_map(seed_value: int, frequency: float = 0.01) -> void:
+	# Uniform weather needs no noise texture. Allocate it only on an explicit request.
+	if not noise_image_rd.is_valid():
+		_create_noise_image()
 	current_seed = seed_value
 	current_frequency = frequency
 
@@ -323,7 +305,7 @@ func generate_noise_map(seed_value: int, frequency: float = 0.01) -> void:
 	push_constant.resize(16)
 	push_constant.encode_s32(0, seed_value)
 	push_constant.encode_float(4, frequency)
-	push_constant.encode_s32(8, ATLAS_RESOLUTION)
+	push_constant.encode_s32(8, atlas_resolution)
 	push_constant.encode_float(12, 0.0)
 
 	var list: int = rd.compute_list_begin()
@@ -331,7 +313,7 @@ func generate_noise_map(seed_value: int, frequency: float = 0.01) -> void:
 	rd.compute_list_bind_uniform_set(list, noise_uniform_set, 0)
 	rd.compute_list_set_push_constant(list, push_constant, push_constant.size())
 	@warning_ignore("integer_division")
-	rd.compute_list_dispatch(list, ATLAS_RESOLUTION / 8, ATLAS_RESOLUTION / 8, 1)
+	rd.compute_list_dispatch(list, atlas_resolution / 8, atlas_resolution / 8, 1)
 	rd.compute_list_end()
 	noise_ready = true
 
@@ -377,15 +359,14 @@ func _apply_pending_stamps() -> void:
 	for i: int in pending_stamps.size():
 		var stamp: Dictionary = pending_stamps[i]
 		var uv: Vector2 = stamp[&"uv"]
-		var radius_px: float = stamp[&"radius"] * float(ATLAS_RESOLUTION)
-		var center_px: Vector2 = uv * float(ATLAS_RESOLUTION)
-
-		# Bounding box in pixels, clamped to the atlas.
-		var min_x: int = maxi(0, int(floor(center_px.x - radius_px)))
-		var min_y: int = maxi(0, int(floor(center_px.y - radius_px)))
-		var max_x: int = mini(ATLAS_RESOLUTION - 1, int(ceil(center_px.x + radius_px)))
-		var max_y: int = mini(ATLAS_RESOLUTION - 1, int(ceil(center_px.y + radius_px)))
-
+		# Independent X/Z texel densities turn a world circle into a pixel ellipse.
+		var radius_px: Vector2 = stamp[&"radii"] * atlas_resolution
+		var center_px := uv * atlas_resolution
+		var bounds: Rect2i = stamp[&"bounds"]
+		var min_x := maxi(bounds.position.x, floori(center_px.x - radius_px.x))
+		var min_y := maxi(bounds.position.y, floori(center_px.y - radius_px.y))
+		var max_x := mini(bounds.end.x - 1, ceili(center_px.x + radius_px.x))
+		var max_y := mini(bounds.end.y - 1, ceili(center_px.y + radius_px.y))
 		var width: int = max_x - min_x + 1
 		var height: int = max_y - min_y + 1
 		if width <= 0 or height <= 0:
@@ -421,15 +402,18 @@ func _smooth_atlas_step(delta: float) -> void:
 
 	var push_constant := PackedByteArray()
 	push_constant.resize(8)
+	# Finish exactly at the R8 representation of the target on the last idle frame.
+	if settle_frames_left == 0:
+		frame_speed = 1.0
 	push_constant.encode_float(0, frame_speed)
-	push_constant.encode_float(4, dampen_factor)
+	push_constant.encode_float(4, dampen_factor if settle_frames_left > 0 else 0.0)
 
 	var list := rd.compute_list_begin()
 	rd.compute_list_bind_compute_pipeline(list, smoothing_pipeline)
 	rd.compute_list_bind_uniform_set(list, smoothing_uniform_set, 0)
 	rd.compute_list_set_push_constant(list, push_constant, push_constant.size())
 	@warning_ignore("integer_division")
-	rd.compute_list_dispatch(list, ATLAS_RESOLUTION / 8, ATLAS_RESOLUTION / 8, 1)
+	rd.compute_list_dispatch(list, atlas_resolution / 8, atlas_resolution / 8, 1)
 	rd.compute_list_end()
 
 func _ambient_accumulate_step(delta: float) -> void:
@@ -449,37 +433,57 @@ func _ambient_accumulate_step(delta: float) -> void:
 	rd.compute_list_set_push_constant(list, push_constant, push_constant.size())
 
 	@warning_ignore("integer_division")
-	rd.compute_list_dispatch(list, ATLAS_RESOLUTION / 8, ATLAS_RESOLUTION / 8, 1)
+	rd.compute_list_dispatch(list, atlas_resolution / 8, atlas_resolution / 8, 1)
 
 	rd.compute_list_add_barrier(list)
 	rd.compute_list_end()
 
-func request_stamp(atlas_uv : Vector2, radius_uv: float, value: float, operation: int = OP_MAX_COMPRESS) -> void:
-	pending_stamps.append({
-		&"uv" : atlas_uv,
-		&"radius" : radius_uv,
-		&"value" : value,
-		&"operation" : operation
-	})
+## Legacy circular stamps may cross any number of contiguous six-metre tiles.
+func request_stamp(atlas_uv: Vector2, radius_uv: float, value: float, operation: int = OP_MAX_COMPRESS) -> void:
+	request_region_stamp(atlas_uv, Vector2.ONE * radius_uv, value, operation,
+			Rect2i(Vector2i.ZERO, Vector2i.ONE * atlas_resolution))
 
+## Queue one normalized stamp clipped to an exclusive pixel rectangle.
+func request_region_stamp(uv: Vector2, radii: Vector2, value: float, operation: int, bounds: Rect2i) -> void:
+	if radii.x <= 0 or radii.y <= 0 or value <= 0:
+		return
+	pending_stamps.append({&"uv": uv, &"radii": radii, &"value": value,
+			&"operation": operation, &"bounds": bounds})
+
+## Two vec2s, exclusive pixel end, strength and operation form a 32-byte std430 record.
+## Dispatch starts inside the lower bound. Rounded workgroups must check the upper bound.
 func _pack_stamps(stamps: Array[Dictionary]) -> PackedByteArray:
-	var bytes : PackedByteArray = PackedByteArray()
-	bytes.resize(stamps.size() * 24)
-	var offset : int = 0
-	for stamp: Dictionary in stamps:
+	var bytes := PackedByteArray()
+	bytes.resize(stamps.size() * 32)
+	var offset := 0
+	for stamp in stamps:
 		var uv: Vector2 = stamp[&"uv"]
+		var radii: Vector2 = stamp[&"radii"]
+		var bounds: Rect2i = stamp[&"bounds"]
 		bytes.encode_float(offset, uv.x)
 		bytes.encode_float(offset + 4, uv.y)
-		bytes.encode_float(offset + 8, stamp[&"radius"])
-		bytes.encode_float(offset + 12, stamp[&"value"])
-		bytes.encode_u32(offset + 16, stamp[&"operation"])
-		bytes.encode_u32(offset + 20, 0) # padding
-		offset += 24
+		bytes.encode_float(offset + 8, radii.x)
+		bytes.encode_float(offset + 12, radii.y)
+		bytes.encode_s32(offset + 16, bounds.end.x)
+		bytes.encode_s32(offset + 20, bounds.end.y)
+		bytes.encode_float(offset + 24, stamp[&"value"])
+		bytes.encode_u32(offset + 28, stamp[&"operation"])
+		offset += 32
 	return bytes
 
+## Release resources in dependency order, including optional noise bindings.
 func _exit_tree() -> void:
-	if rd:
-		rd.free_rid(noise_uniform_set)
-		rd.free_rid(noise_image_rd)
-		rd.free_rid(noise_pipeline)
-		rd.free_rid(noise_shader)
+	if not rd:
+		return
+	atlas_texture_wrapper.texture_rd_rid = RID()
+	displayed_atlas_texture_wrapper.texture_rd_rid = RID()
+	if noise_texture_rd:
+		noise_texture_rd.texture_rd_rid = RID()
+	for handle in mip_uniform_sets + displayed_mip_views:
+		rd.free_rid(handle)
+	for handle in [noise_uniform_set, ambient_uniform_set, smoothing_uniform_set,
+			noise_image_rd, displayed_atlas_texture, atlas_texture, noise_pipeline,
+			ambient_pipeline, smoothing_pipeline, mipmap_pipeline, pipeline,
+			noise_shader, ambient_shader, smoothing_shader, mipmap_shader, shader]:
+		if handle.is_valid():
+			rd.free_rid(handle)

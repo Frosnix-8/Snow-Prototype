@@ -5,7 +5,18 @@ uniform sampler2D snow_tex : filter_linear_mipmap_anisotropic, repeat_disable;
 uniform sampler2D snow_curve_intensity;
 //height of the snow when at max height.
 uniform float max_height : hint_range(0.0, 2.0, 0.1) = 2.0;
-//x,y are U and V min. z, w are U and V max.
+// Atlas UV origin and extent of this mesh. Zero extent selects legacy tile_scale.
+instance uniform vec2 patch_extent = vec2(0.0);
+// Complete surface bounds (min UV, max UV), shared by every quadtree leaf.
+uniform vec4 surface_bounds = vec4(0.0, 0.0, 1.0, 1.0);
+// Pin only the exterior vertex ring to compression 1, never internal LOD edges.
+uniform bool snap_border = false;
+// Fine intervals per neighbouring segment on the left, right, top and bottom.
+instance uniform vec4 edge_strides = vec4(1.0);
+// Number of intervals along a leaf edge, used to locate matching coarse vertices.
+uniform float patch_segments = 64.0;
+// Detail repeats per atlas UV unit, zero selects the original tile mapping.
+uniform vec2 detail_repeats = vec2(0.0);
 instance uniform vec2 UV_local_coordinates = vec2(0.0,0.0);
 instance uniform int lod_level : hint_range(0, 6, 1) = 0;
 // = 128 / 2048
@@ -41,10 +52,29 @@ varying mat3 modelview_normal_matrix;
 varying float strongest_attenuation;
 
 
+// Limit the filter footprint to the reserved rectangle at each sampled mip.
+float snow_depth(vec2 uv, float mip) {
+	if (patch_extent.x == 0.0) {
+		return textureLod(snow_tex, uv, mip).r;
+	}
+	vec2 texels = vec2(textureSize(snow_tex, 0));
+	vec2 span = (surface_bounds.zw - surface_bounds.xy) * texels;
+	float level = min(floor(mip), floor(log2(min(span.x, span.y))));
+	vec2 step_uv = vec2(exp2(level)) / texels;
+	vec2 lo = (ceil(surface_bounds.xy / step_uv) + 0.5) * step_uv;
+	vec2 hi = (floor(surface_bounds.zw / step_uv) - 0.5) * step_uv;
+	if (any(greaterThan(lo, hi))) {
+		lo = surface_bounds.xy + 0.5 / texels;
+		hi = surface_bounds.zw - 0.5 / texels;
+		level = 0.0;
+	}
+	return textureLod(snow_tex, clamp(uv, lo, hi), level).r;
+}
+
 // Samples the heightmap at a UV and returns world-space-scale height,
 // using the same black=snow/white=compressed convention as everywhere else.
 float sample_snow_height(vec2 uv) {
-	return (1.0 - clamp(textureLod(snow_tex, uv, 0.0).r, 0.0, 1.0)) * max_height;
+	return (1.0 - clamp(snow_depth(uv, 0.0), 0.0, 1.0)) * max_height;
 }
 
 float blur_1d(vec2 uv, vec2 direction, float texel_size) {
@@ -171,13 +201,13 @@ void update_snow_normal(
 	out_binormal = tangent_y;
 }
 float sample_average_snow_height(vec2 uv, float mip) {
-	float texel = tile_scale / 128.0;
+	float texel = 1.0 / float(textureSize(snow_tex, 0).x);
 	float h = 0.0;
 
-	h += textureLod(snow_tex, uv + texel * vec2( 4.0,  0.0), mip).r;
-	h += textureLod(snow_tex, uv + texel * vec2(-4.0,  0.0), mip).r;
-	h += textureLod(snow_tex, uv + texel * vec2( 0.0,  4.0), mip).r;
-	h += textureLod(snow_tex, uv + texel * vec2( 0.0, -4.0), mip).r;
+	h += snow_depth(uv + texel * vec2( 4.0,  0.0), mip);
+	h += snow_depth(uv + texel * vec2(-4.0,  0.0), mip);
+	h += snow_depth(uv + texel * vec2( 0.0,  4.0), mip);
+	h += snow_depth(uv + texel * vec2( 0.0, -4.0), mip);
 
 	return (1.0 - h * 0.25) * max_height;
 }
@@ -195,14 +225,30 @@ float sample_relative_snow_height(vec2 uv, float mip_level) {
 	);
 }
 void vertex() {
-	vec2 UV_local = (UV * tile_scale) + UV_local_coordinates;
+	vec2 UV_local = (UV * (patch_extent.x > 0.0 ? patch_extent : vec2(tile_scale))) + UV_local_coordinates;
 	vec3 local_up = normalize((inverse(MODEL_MATRIX) * vec4(0.0, 1.0, 0.0, 0.0)).xyz);
 	
 	float final_height = sample_snow_height(UV_local);
+	// On a fine edge interpolate between the same two displaced vertices as its neighbour.
+	float stride = UV.x == 0.0 ? edge_strides.x : (UV.x == 1.0 ? edge_strides.y : 1.0);
+	bool vertical = stride > 1.0;
+	if (!vertical) {
+		stride = UV.y == 0.0 ? edge_strides.z : (UV.y == 1.0 ? edge_strides.w : 1.0);
+	}
+	if (stride > 1.0) {
+		float fraction = fract((vertical ? UV.y : UV.x) * patch_segments / stride);
+		vec2 step_uv = (vertical ? vec2(0.0, patch_extent.y) : vec2(patch_extent.x, 0.0)) * stride / patch_segments;
+		vec2 start_uv = UV_local - step_uv * fraction;
+		final_height = mix(sample_snow_height(start_uv), sample_snow_height(start_uv + step_uv), fraction);
+	}
+	vec2 edge = min(UV_local - surface_bounds.xy, surface_bounds.zw - UV_local);
+	if (snap_border && min(edge.x, edge.y) <= 0.0000001) {
+		final_height = 0.0;
+	}
 	VERTEX = VERTEX + local_up * final_height;
 	
 	if (use_vertex_normals && update_normal_on_vertex_displace) {
-		float texel_size = tile_scale / 128.0; // one atlas texel, in local UV units
+		float texel_size = 1.0 / float(textureSize(snow_tex, 0).x); // one atlas texel, in local UV units
 		vec3 new_normal;
 		vec3 new_tangent;
 		_update_snow_normal(UV_local, texel_size, new_normal, new_tangent);
@@ -219,11 +265,11 @@ void vertex() {
 void fragment() {
 	mat3 tbn = mat3(TANGENT, BINORMAL, NORMAL);
 
-	vec2 UV_local = (UV * tile_scale) + UV_local_coordinates;
+	vec2 UV_local = (UV * (patch_extent.x > 0.0 ? patch_extent : vec2(tile_scale))) + UV_local_coordinates;
 	float local_height = sample_snow_height(UV_local);
 
 
-	vec2 detail_uv = UV * detail_scale;
+	vec2 detail_uv = (patch_extent.x > 0.0 ? (UV_local - surface_bounds.xy) * detail_repeats : UV) * detail_scale;
 
 	vec3 detail_normal =
 	texture(detail_normal_tex, detail_uv).rgb * 2.0 - 1.0;
@@ -238,7 +284,7 @@ void fragment() {
 	NORMAL_MAP = detail_normal;
 	
 	if (!use_vertex_normals && update_normal_on_vertex_displace){
-		float texel_size = tile_scale / 128.0;
+		float texel_size = 1.0 / float(textureSize(snow_tex, 0).x);
 
 		vec3 snow_normal;
 		vec3 snow_tangent;
@@ -267,7 +313,7 @@ void fragment() {
 		);
 	}
 
-	float depth = texture(snow_tex, UV_local).r;
+	float depth = patch_extent.x > 0.0 ? snow_depth(UV_local, 0.0) : texture(snow_tex, UV_local).r;
 	float detail_reductor_factor;
 	float depth_factor = pow(1.0 - depth, ice_tint_power);
 	vec3 ice_color = mix(ice_shallow_color, ice_deep_color, depth_factor);

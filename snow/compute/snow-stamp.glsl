@@ -16,10 +16,10 @@ const uint OP_ACCUMULATE = 1;
 
 struct Stamp {
 	vec2 uv_center;
-	float radius;
+	vec2 radii; // UV half extents for a circular footprint in metres
+	ivec2 pixel_end; // exclusive region limit after rounding up dispatch groups
 	float value;
 	uint operation;
-	uint _padding; // keeps the struct at 24 bytes, matching _pack_stamps() in GDScript
 };
 
 layout(binding = 1, std430) restrict readonly buffer StampBuffer {
@@ -42,18 +42,19 @@ void main() {
 	}
 
 	Stamp s = stamps[params.stamp_index];
+	if (any(greaterThanEqual(pixel, s.pixel_end))) return;
 	vec2 uv = (vec2(pixel) + 0.5) / vec2(atlas_size);
 
 	// squared distance first, so pixels outside the stamp skip the sqrt
-	vec2 d = uv - s.uv_center;
+	vec2 d = (uv - s.uv_center) / s.radii;
 	float dist_sq = dot(d, d);
-	if (dist_sq >= s.radius * s.radius) {
+	if (dist_sq >= 1.0) {
 		return;
 	}
 
 	float result = imageLoad(snow_atlas, pixel).r;
 
-	float t = 1.0 - (sqrt(dist_sq) / s.radius);
+	float t = 1.0 - sqrt(dist_sq);
 	float falloff = smoothstep(0.0, 1.0, t);
 	float stamp_value = clamp(s.value * falloff, 0.0, 1.0);
 

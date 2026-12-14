@@ -12,8 +12,6 @@ static var cached_camera : Camera3D
 
 var cached_distance_to_cam : float
 const MAX_COLLISION_UPDATES_PER_FRAME : int = 32
-const TILE_TEXTURE_RESOLUTION : int = 128
-const ATLAS_TEXTURE_RESOLUTION : int = 2048
 const CPU_HEIGHTMAP_RESOLUTION : int = 32
 const CPU_HEIGHTMAP_RESOLUTION_REDUCED : int = 13
 const CPU_HEIGHTMAP_SCALE : float = 0.5
@@ -407,7 +405,7 @@ func CPU_queue_event_radial(local_uv : Vector2, radius: float, depth : float, gl
 
 	else:
 		push_warning("WARNING: threading is disabled, collisions may incurr performance costs")
-		CPU_snow_compression_event_radial(local_uv, radius, depth)
+		CPU_snow_compression_event_radial(local_uv, radius, depth, accumulate)
 	#if the radius is too big, tell nearby snow tiles to register as well.
 	if disable_propagate:
 		#print("canceled propagate.")
@@ -433,13 +431,12 @@ func CPU_snow_compression_event_radial(local_uv : Vector2, radius: float, depth 
 	
 	if !use_thread:
 		collisions_changed = true
-	depth *= 1.2
 	var grid_res := CPU_HEIGHTMAP_RESOLUTION
-	if radius <= 1.55 and !accumulate:
-		radius *= 1.5
-	elif accumulate and radius > 2.0:
-		#print("accumulate snow anti-depth is ", depth)
-		depth *= 15.0
+	# Preserve legacy footprint tuning only for compression.
+	if not accumulate:
+		depth *= 1.2
+		if radius <= 1.55:
+			radius *= 1.5
 	var falloff_radius : float = radius * UV_REDUCTOR_RATIO
 	
 	var center_x : float = local_uv.x * (grid_res - 1)
@@ -634,27 +631,18 @@ func on_explosion(world_position: Vector3, radius: float, depth: float, autodept
 
 ##Large snow events that will consistently exceed multiple tiles.
 func on_accumulative_exposion(world_position: Vector3, radius: float, accumulation_intensity : float, _autodepth: bool = false) -> void:
-	#print("initiating accumulative explosion")
-	for tile: Snow_Tile in SnowSurfaceManager.get_tiles_in_radius(world_position, radius):
-		tile.on_accumulate_event(world_position, radius, accumulation_intensity, false, true)
+	on_accumulate_event(world_position, radius, accumulation_intensity, false, true)
 
-#endregion
-
-##Call for minor events that accumulate snow rather than compress it. accumulation intensity is the percentage of accumulation on the snow per second.
-func on_accumulate_event(world_position: Vector3, radius: float, accumulation_intensity : float = 0.005, visualonly : bool = false, is_large_event : bool = false) -> void:
-	var local_uv : Vector2 = world_to_tile_uv(world_position)
-	accumulation_intensity *= get_process_delta_time()
-	#print("accumulation intensity is ", accumulation_intensity)
-	if !visualonly: 
-		
-		var full_height : float = SNOW_MAX_HEIGHT / CPU_HEIGHTMAP_SCALE
-		var cpu_accumulation_depth : float = accumulation_intensity * full_height * 2.55
-		var cpu_radius := radius
-		if accumulation_intensity > 1.0:
-			cpu_accumulation_depth *= 0.001
-			cpu_radius = radius - 1.0
-		CPU_queue_event_radial(local_uv, cpu_radius, cpu_accumulation_depth, world_position, is_large_event, true)
-	GPU_snow_accumulation_event(local_uv, radius, accumulation_intensity)
+## Integrate a normalized rate once. Existing callers pass the footprint diameter in metres.
+## All legacy tiles share one atlas, so only CPU work fans out across the footprint.
+func on_accumulate_event(world_position: Vector3, radius: float, accumulation_intensity: float = 0.005, visualonly: bool = false, _is_large_event: bool = false) -> void:
+	var amount := maxf(0.0, accumulation_intensity * get_physics_process_delta_time())
+	GPU_snow_accumulation_event(world_to_tile_uv(world_position), radius, amount)
+	if visualonly:
+		return
+	for tile in SnowSurfaceManager.get_tiles_in_radius(world_position, radius * 0.5):
+		tile.CPU_queue_event_radial(tile.world_to_tile_uv(world_position), radius,
+				amount * SNOW_MAX_HEIGHT / CPU_HEIGHTMAP_SCALE, world_position, true, true)
 
 ##Call this when you have just an "event" which doesn't select depth. instead, depth is derived from the lowest point of the event.
 @rpc("any_peer","call_local","reliable")

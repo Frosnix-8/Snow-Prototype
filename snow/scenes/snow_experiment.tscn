@@ -1,0 +1,24 @@
+[gd_scene format=3]
+
+[ext_resource type="PackedScene" path="res://addons/dynamic-interactible-snow/snow/scenes/unified_snow.tscn" id="1_body"]
+[ext_resource type="Script" path="res://addons/dynamic-interactible-snow/snow/scripts/snow_experiment.gd" id="2_demo"]
+
+[node name="SnowExperiment" type="Node3D"]
+script = ExtResource("2_demo")
+
+[node name="Camera" type="Camera3D" parent="."]
+position = Vector3(44, 9, 12)
+rotation = Vector3(-0.55, 0, 0)
+
+[node name="Sun" type="DirectionalLight3D" parent="."]
+rotation = Vector3(-0.85, 0.6, 0)
+
+[node name="Field" parent="." instance=ExtResource("1_body")]
+pixels = Rect2i(0, 0, 1792, 1792)
+
+[node name="Snippet" parent="." instance=ExtResource("1_body")]
+position = Vector3(52, 0, 0)
+metres = Vector2(6, 10)
+pixels = Rect2i(1792, 0, 256, 384)
+snap_border = true
+levels = 0
