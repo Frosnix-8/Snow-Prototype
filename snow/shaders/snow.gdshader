@@ -5,6 +5,8 @@ uniform sampler2D snow_tex : filter_linear_mipmap_anisotropic, repeat_disable;
 uniform sampler2D snow_curve_intensity;
 //height of the snow when at max height.
 uniform float max_height : hint_range(0.0, 2.0, 0.1) = 2.0;
+// Leaf center in body-local X/Z metres. Legacy meshes keep their own transforms.
+instance uniform vec2 patch_center = vec2(0.0);
 // Atlas UV origin and extent of this mesh. Zero extent selects legacy tile_scale.
 instance uniform vec2 patch_extent = vec2(0.0);
 // Complete surface bounds (min UV, max UV), shared by every quadtree leaf.
@@ -224,11 +226,22 @@ float sample_relative_snow_height(vec2 uv, float mip_level) {
 		1.0
 	);
 }
+// Pinned corners must contribute zero to both ends of a stitched segment.
+float vertex_height(vec2 uv) {
+	vec2 edge = min(uv - surface_bounds.xy, surface_bounds.zw - uv);
+	if (snap_border && min(edge.x, edge.y) <= 0.0000001) {
+		return 0.0;
+	}
+	return sample_snow_height(uv);
+}
+
 void vertex() {
+	// Project shared vertices through a single model-view matrix for the entire field.
+	VERTEX.xz += patch_center;
 	vec2 UV_local = (UV * (patch_extent.x > 0.0 ? patch_extent : vec2(tile_scale))) + UV_local_coordinates;
 	vec3 local_up = normalize((inverse(MODEL_MATRIX) * vec4(0.0, 1.0, 0.0, 0.0)).xyz);
 	
-	float final_height = sample_snow_height(UV_local);
+	float final_height = vertex_height(UV_local);
 	// On a fine edge interpolate between the same two displaced vertices as its neighbour.
 	float stride = UV.x == 0.0 ? edge_strides.x : (UV.x == 1.0 ? edge_strides.y : 1.0);
 	bool vertical = stride > 1.0;
@@ -239,11 +252,7 @@ void vertex() {
 		float fraction = fract((vertical ? UV.y : UV.x) * patch_segments / stride);
 		vec2 step_uv = (vertical ? vec2(0.0, patch_extent.y) : vec2(patch_extent.x, 0.0)) * stride / patch_segments;
 		vec2 start_uv = UV_local - step_uv * fraction;
-		final_height = mix(sample_snow_height(start_uv), sample_snow_height(start_uv + step_uv), fraction);
-	}
-	vec2 edge = min(UV_local - surface_bounds.xy, surface_bounds.zw - UV_local);
-	if (snap_border && min(edge.x, edge.y) <= 0.0000001) {
-		final_height = 0.0;
+		final_height = mix(vertex_height(start_uv), vertex_height(start_uv + step_uv), fraction);
 	}
 	VERTEX = VERTEX + local_up * final_height;
 	

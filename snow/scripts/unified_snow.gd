@@ -443,7 +443,6 @@ func _make_patch(level: int) -> MeshInstance3D:
 	patch.hide()
 	patch.mesh = planes[level]
 	patch.material_override = material
-	patch.extra_cull_margin = SNOW_MAX_HEIGHT
 	patch.gi_mode = snow_mesh.gi_mode
 	patch.set_instance_shader_parameter("patch_extent", region.size / (1 << level))
 	patch.set_instance_shader_parameter("lod_level", levels - level)
@@ -451,11 +450,15 @@ func _make_patch(level: int) -> MeshInstance3D:
 	patches.append(patch)
 	return patch
 
-## Reposition only a newly visible patch. Unusual aspect ratios may exceed the reserve.
+## Position the vertices and their culling bounds together, leaving each mesh at the
+## body origin. Reused leaves must never interpolate between unrelated positions.
 func _acquire_patch(rect: Rect2, level: int) -> MeshInstance3D:
 	var patch: MeshInstance3D = _make_patch(level) if pools[level].is_empty() else pools[level].pop_back()
 	var center := (rect.get_center() - Vector2.ONE * 0.5) * metres
-	patch.position = Vector3(center.x, 0, center.y)
+	patch.set_instance_shader_parameter("patch_center", center)
+	var size := rect.size * metres
+	var corner := center - size * 0.5
+	patch.custom_aabb = AABB(Vector3(corner.x, 0, corner.y), Vector3(size.x, SNOW_MAX_HEIGHT, size.y))
 	patch.set_instance_shader_parameter("UV_local_coordinates", local_to_atlas_uv(rect.position))
 	return patch
 
