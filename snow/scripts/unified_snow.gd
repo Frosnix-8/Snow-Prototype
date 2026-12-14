@@ -13,10 +13,12 @@ extends Snow_Tile
 @export_range(0, 7) var levels := 4
 ## Number of intervals along each edge of a leaf.
 @export_range(8, 128, 8) var segments := 64
+## Reserve render nodes per depth during loading. Zero grows the pool on demand.
+@export_range(0, 64) var prewarm_per_level := 36
 ## Uniform spacing of collision samples in metres.
 @export var spacing := 0.25
 ## Maximum number of intervals along a collision chunk edge.
-@export_range(4, 512) var chunk_cells := 32
+@export_range(4, 512) var chunk_cells := 64
 
 ## Dimensions in intervals. The shared grid includes one extra row and column.
 var cells: Vector2i
@@ -24,11 +26,11 @@ var cells: Vector2i
 var region: Rect2
 ## Per-body copy shared by its leaf meshes.
 var material: ShaderMaterial
-## Pooled render nodes indexed by traversal order.
+## Pooled render nodes in allocation order.
 var patches: Array[MeshInstance3D] = []
 ## One reusable plane per subdivision depth.
 var planes: Array[PlaneMesh] = []
-## Normalized leaf rectangles in pool order, used to find coarser neighbours.
+## Normalized leaf rectangles in traversal order, used to find coarser neighbours.
 var leaves: Array[Rect2] = []
 ## Number of visible leaves in this traversal.
 var visible_count := 0
@@ -36,11 +38,10 @@ var visible_count := 0
 var focus := Vector3.INF
 ## Collision resources indexed by integer chunk coordinates.
 var shapes: Dictionary[Vector2i, HeightMapShape3D] = {}
-## Set of chunks awaiting one map_data assignment per physics tick.
-var dirty: Dictionary[Vector2i, bool] = {}
-
 ## Validate the reservation before allocating physics or render resources.
 func _ready() -> void:
+	if pending_position.y > -9999:
+		global_position = pending_position
 	snow_mesh.hide()
 	coliision.disabled = true
 	set_physics_process(false)
@@ -60,6 +61,7 @@ func _ready() -> void:
 		return
 	cells = Vector2i((metres / spacing).round())
 	region = Rect2(Vector2(pixels.position) / side, Vector2(pixels.size) / side)
+	prepare_UV_local()
 	material = source_material.duplicate()
 	material.set_shader_parameter("snow_tex", SnowComputeManager.displayed_atlas_texture_wrapper)
 	material.set_shader_parameter("max_height", SNOW_MAX_HEIGHT)
@@ -73,6 +75,9 @@ func _ready() -> void:
 		plane.subdivide_width = segments - 1
 		plane.subdivide_depth = segments - 1
 		planes.append(plane)
+		pools.append([])
+		for i in mini(prewarm_per_level, 1 << (2 * level)):
+			pools[level].append(_make_patch(level))
 	if not no_collision:
 		_build_shapes()
 		TMP_CPU_heightmap_reset(0.0)
@@ -80,13 +85,15 @@ func _ready() -> void:
 	set_physics_process(true)
 	_update_tree()
 
-## The shared grid already handles all boundaries.
+## Chunk overlap already handles all boundaries.
 func _on_all_tiles_ready() -> void:
 	pass
 
 ## Reuse the body for raycasts while giving each chunk an independently writable shape.
 func _build_shapes() -> void:
-	snow_map_CPU.resize((cells.x + 1) * (cells.y + 1))
+	var bounds := Rect2i(Vector2i.ZERO, cells + Vector2i.ONE)
+	if snap_border:
+		bounds = bounds.grow(-1)
 	for z in range(0, cells.y, chunk_cells):
 		for x in range(0, cells.x, chunk_cells):
 			var origin := Vector2i(x, z)
@@ -101,52 +108,122 @@ func _build_shapes() -> void:
 			node.position = Vector3(center.x, 0, center.y)
 			add_child(node)
 			shapes[origin / chunk_cells] = shape
+			chunks[origin / chunk_cells] = Batch.Chunk.new(origin, size + Vector2i.ONE, bounds, SNOW_MAX_HEIGHT / spacing)
 
-## Convert normalized compression into physical metres, including the shared outer edge.
+## Independent height storage and worker implementation.
+const Batch = preload("snow_chunk_batch.gd")
+## Stable chunk coordinates map to persistent sample buffers.
+var chunks: Dictionary[Vector2i, Batch.Chunk] = {}
+## Chunks currently being evaluated.
+var batch: Batch
+## WorkerThreadPool handle, or -1 when no group is running.
+var group_id := -1
+## Prefix of queued_events owned by the active batch until publication.
+var submitted := 0
+
+## A reset is a barrier. Discard old results before replacing all buffers.
 func TMP_CPU_heightmap_reset(value: float) -> void:
-	snow_map_CPU.fill((1.0 - value) * SNOW_MAX_HEIGHT)
+	_join(false)
+	snow_map_CPU = PackedFloat32Array()
+	queued_events.clear()
 	pending_blizzard_accumulation = 0.0
-	for key in shapes:
-		dirty[key] = true
-	_flush_shapes()
+	for key in chunks:
+		var chunk := chunks[key]
+		chunk.reset(value)
+		shapes[key].map_data = chunk.data
+	collisions_changed = false
+	CPU_important_update = false
 
-## Upload only changed chunks. The border samples belong to both adjacent shapes.
-func _flush_shapes() -> void:
-	for key in dirty:
-		var shape := shapes[key]
-		var origin := key * chunk_cells
-		var data := PackedFloat32Array()
-		data.resize(shape.map_width * shape.map_depth)
-		for row in shape.map_depth:
-			var z := origin.y + row
-			for column in shape.map_width:
-				var x := origin.x + column
-				if snap_border and (x == 0 or z == 0 or x == cells.x or z == cells.y):
-					continue
-				data[row * shape.map_width + column] = snow_map_CPU[z * (cells.x + 1) + x] / spacing
-		shape.map_data = data
-	dirty.clear()
-
-## Batch ambient snowfall to the collision cadence and update LOD only after camera motion.
+## Collect only finished jobs during gameplay. An urgent scoop can force publication.
 func _physics_process(delta: float) -> void:
 	ticks += 1
+	if group_id >= 0 and WorkerThreadPool.is_group_task_completed(group_id):
+		_join()
 	if SnowSurfaceManager.blizzard_active and not no_collision:
 		pending_blizzard_accumulation += SnowSurfaceManager.blizzard_accumulation_rate * delta * SNOW_MAX_HEIGHT
-	if ticks % maxi(1, collision_update_ratio) == 0:
-		_apply_weather()
-		_flush_shapes()
+	if CPU_important_update:
+		CPU_collision_update()
+	elif ticks % maxi(1, collision_update_ratio) == 0 and group_id < 0:
+		_dispatch()
 	if ticks % 6 == 0:
 		_update_tree()
 
-## Apply outstanding ambient height before any new deformation.
+## Store weather in event order so it cannot refill a subsequent footprint early.
 func _apply_weather() -> void:
-	if pending_blizzard_accumulation <= 0:
+	if pending_blizzard_accumulation > 0.0:
+		queued_events.append({&"weather": pending_blizzard_accumulation / spacing})
+		pending_blizzard_accumulation = 0.0
+
+## Route one ordered event to each overlapping chunk, including shared edges.
+func _dispatch() -> void:
+	_apply_weather()
+	if queued_events.is_empty():
 		return
-	for i in snow_map_CPU.size():
-		snow_map_CPU[i] = minf(SNOW_MAX_HEIGHT, snow_map_CPU[i] + pending_blizzard_accumulation)
-	for key in shapes:
-		dirty[key] = true
-	pending_blizzard_accumulation = 0.0
+	batch = Batch.new()
+	submitted = queued_events.size()
+	for event in queued_events:
+		if event.has(&"weather"):
+			var weather := Vector4(0, 0, 0, event.weather)
+			for chunk in chunks.values():
+				if chunk.refillable or not chunk.events.is_empty():
+					_append(chunk, weather)
+			continue
+		var bounds: Rect2i = event.bounds
+		var start := (bounds.position - Vector2i.ONE).max(Vector2i.ZERO) / chunk_cells
+		var end := bounds.end.min(cells - Vector2i.ONE) / chunk_cells
+		for z in range(start.y, end.y + 1):
+			for x in range(start.x, end.x + 1):
+				_append(chunks[Vector2i(x, z)], event.stamp)
+	var count := batch.work.size()
+	if use_thread and count > 1:
+		group_id = WorkerThreadPool.add_group_task(batch.run, count, mini(4, count), false, "Snow chunks")
+	else:
+		for i in count:
+			batch.run(i)
+		_join()
+
+## Register each chunk once, even when several stamps overlap it.
+func _append(chunk: Batch.Chunk, event: Vector4) -> void:
+	if chunk.events.is_empty():
+		batch.work.append(chunk)
+	chunk.events.append(event)
+
+## Join before accessing buffers. Only the main thread modifies physics resources.
+func _join(publish: bool = true) -> void:
+	if not batch:
+		return
+	if group_id >= 0:
+		WorkerThreadPool.wait_for_group_task_completion(group_id)
+		group_id = -1
+	if publish:
+		snow_map_CPU = PackedFloat32Array()
+		for chunk in batch.work:
+			if chunk.changed:
+				shapes[chunk.origin / chunk_cells].map_data = chunk.data
+	queued_events = queued_events.slice(submitted)
+	submitted = 0
+	batch = null
+	collisions_changed = not queued_events.is_empty()
+
+## Build a metre snapshot only for legacy readers. Gameplay reads collision shapes.
+func _chunk_snapshot() -> PackedFloat32Array:
+	var result := PackedFloat32Array()
+	var pitch := cells.x + 1
+	result.resize(pitch * (cells.y + 1))
+	for key in chunks:
+		var chunk := chunks[key]
+		var published := shapes[key].map_data
+		var width := chunk.size.x
+		for z in chunk.size.y:
+			var row: int = (chunk.origin.y + z) * pitch + chunk.origin.x
+			for x in width:
+				result[row + x] = published[z * width + x] * spacing
+	return result
+
+## Ensure worker references cannot outlive this layout.
+func _exit_tree() -> void:
+	_join(false)
+	super._exit_tree()
 
 ## Map world X/Z to the entire body, independent of the current render tree.
 func world_to_tile_uv(world_position: Vector3) -> Vector2:
@@ -164,7 +241,7 @@ func GPU_snow_compression_event(local_uv: Vector2, radius: float, depth: float =
 
 ## Integrate the storm rate once for both representations.
 func on_accumulate_event(world_position: Vector3, radius: float, accumulation_intensity: float = 0.005, visualonly: bool = false, _is_large_event: bool = false) -> void:
-	var amount := accumulation_intensity * get_physics_process_delta_time()
+	var amount := maxf(0.0, accumulation_intensity * get_physics_process_delta_time())
 	var uv := world_to_tile_uv(world_position)
 	GPU_snow_accumulation_event(uv, radius, amount)
 	if not visualonly:
@@ -180,62 +257,176 @@ func on_explosion(world_position: Vector3, radius: float, depth: float, autodept
 ## Evaluate the compute shader's radial profile directly at collision vertices.
 ## The inherited event API supplies normalized depth and diameter in metres.
 func CPU_queue_event_radial(local_uv: Vector2, radius: float, depth: float, _global_pos: Vector3 = Vector3.ZERO, _disable_propagate: bool = false, accumulate: bool = false) -> void:
+	_queue_stamp(local_uv, radius, depth, accumulate)
+
+## Direct legacy stamps return inclusive sample bounds. A negative size means no change.
+func CPU_snow_compression_event_radial(local_uv: Vector2, radius: float, depth: float, accumulate: bool = false) -> Rect2i:
+	var bounds := _queue_stamp(local_uv, radius, depth, accumulate)
+	CPU_collision_update()
+	return bounds
+
+## Keep the legacy event keys alongside precomputed grid coordinates for routing.
+func _queue_stamp(local_uv: Vector2, radius: float, depth: float, accumulate: bool) -> Rect2i:
+	var empty := Rect2i(0, 0, -1, -1)
 	if no_collision or radius <= 0 or depth <= 0:
-		return
+		return empty
 	_apply_weather()
 	var center := local_uv * Vector2(cells)
 	var reach := radius * 0.5 / spacing
 	var first := Vector2i((center - Vector2.ONE * reach).ceil()).max(Vector2i.ZERO)
 	var last := Vector2i((center + Vector2.ONE * reach).floor()).min(cells)
-	for z in range(first.y, last.y + 1):
-		for x in range(first.x, last.x + 1):
-			var distance := center.distance_to(Vector2(x, z))
-			if distance >= reach:
-				continue
-			var amount := clampf(depth * smoothstep(0.0, 1.0, 1.0 - distance / reach), 0.0, 1.0)
-			var index := z * (cells.x + 1) + x
-			if accumulate:
-				snow_map_CPU[index] = minf(SNOW_MAX_HEIGHT, snow_map_CPU[index] + amount * SNOW_MAX_HEIGHT)
-			else:
-				snow_map_CPU[index] = minf(snow_map_CPU[index], (1.0 - amount) * SNOW_MAX_HEIGHT)
-	var start := (first - Vector2i.ONE).max(Vector2i.ZERO) / chunk_cells
-	var end := last.min(cells - Vector2i.ONE) / chunk_cells
-	for z in range(start.y, end.y + 1):
-		for x in range(start.x, end.x + 1):
-			dirty[Vector2i(x, z)] = true
+	if first.x > last.x or first.y > last.y:
+		return empty
+	var bounds := Rect2i(first, last - first)
+	var stamp := Vector4(center.x, center.y, reach, -depth if accumulate else depth)
+	queued_events.append({&"local_uv": local_uv, &"radius": radius, &"depth": depth,
+			&"accumulate": accumulate, &"stamp": stamp, &"bounds": bounds})
+	collisions_changed = true
+	return bounds
 
-## Repartition after one metre of camera motion. Hide unused pool entries.
+## Prevent legacy jobs from downsampling the chunked field.
+func uses_chunk_collisions() -> bool:
+	return true
+
+## Legacy rectangular query used by SnowSurfaceManager.
+func surface_half_extents() -> Vector2:
+	return metres * 0.5
+
+## The old radius argument denotes a diameter along both axes.
+func exceeds_current_tile(radius: float, local_uv: Vector2) -> bool:
+	var edge := local_uv.min(Vector2.ONE - local_uv) * metres
+	return minf(edge.x, edge.y) < radius * 0.5
+
+## Compatibility setup hooks keep the validated region and chunk layout intact.
+func prepare_UV_local() -> void:
+	UV_position = region.position
+
+## Refresh the shared texture without replacing customized materials.
+func prepare_material_UV() -> void:
+	if material:
+		material.set_shader_parameter("snow_tex", SnowComputeManager.displayed_atlas_texture_wrapper)
+
+## Unified surfaces never propagate to another reservation.
+func prepare_neighbors() -> void:
+	snow_tile_neightbors.clear()
+
+## The inherited fixed-size shape must remain disabled.
+func prepare_collisions() -> void:
+	coliision.disabled = true
+
+## Legacy initialization requests full snow on the configured grid.
+func prepare_CPU_heightmaps() -> void:
+	TMP_CPU_heightmap_reset(0.0)
+
+## The unified grid already has collision resolution. Publish pending edits directly.
+func CPU_heightmap_create_low_synchronous() -> void:
+	CPU_collision_update()
+
+## Legacy callers may request a rebuild for another body.
+func CPU_heightmap_create_low(user: Snow_Tile) -> void:
+	user.CPU_heightmap_create_low_synchronous()
+
+## Publish edits without touching the old 13 by 13 shape.
+func CPU_collision_update() -> void:
+	_join()
+	_dispatch()
+	_join()
+	CPU_important_update = false
+
+## Explicit weather requests bypass the cadence.
+func CPU_force_blizzard_collisions_update() -> void:
+	CPU_collision_update()
+
+## The legacy worker's live grid is now the sole authoritative metre grid.
+func CPU_snow_accumulation_event_blizzard_flush(_snow_map: PackedFloat32Array) -> PackedFloat32Array:
+	CPU_collision_update()
+	return snow_map_CPU
+
+## Accept direct neighbour calls without applying the legacy seam multiplier.
+func CPU_neighbor_queue_event(local_uv: Vector2, radius: float, depth: float, global_pos: Vector3, accumulate: bool) -> void:
+	CPU_queue_event_radial(local_uv, radius, depth, global_pos, true, accumulate)
+
+## Preserve the original spelling and avoid the old six-metre center-distance cutoff.
+func _on_neightbor_request_compression(world_position: Vector3, depth: float, radius: float, accumulate: bool) -> void:
+	CPU_neighbor_queue_event(world_to_tile_uv(world_position), radius, depth, world_position, accumulate)
+
+## Preserve the misspelled stormball entry point used by both projectiles.
+func on_accumulative_exposion(world_position: Vector3, radius: float, accumulation_intensity: float, _autodepth: bool = false) -> void:
+	on_accumulate_event(world_position, radius, accumulation_intensity, false, true)
+
+## Also expose the corrected spelling for new callers.
+func on_accumulative_explosion(world_position: Vector3, radius: float, accumulation_intensity: float, autodepth: bool = false) -> void:
+	on_accumulative_exposion(world_position, radius, accumulation_intensity, autodepth)
+
+## Visible rectangles retain their nodes across splits elsewhere in the tree.
+var active: Dictionary[Rect2, MeshInstance3D] = {}
+## Retired nodes remain bound to the plane of their depth for later reuse.
+var pools: Array[Array] = []
+## The next partition maps each normalized rectangle to its subdivision depth.
+var partition: Dictionary[Rect2, int] = {}
+## Last uploaded coarse-edge steps for surviving patches.
+var seams: Dictionary[Rect2, Vector4] = {}
+## Detect changes from the game's graphics settings even with a stationary camera.
+var shadow_setting := -1
+
+## Legacy request to refresh the current camera's partition and shadows.
+func LOD_mesh_update() -> void:
+	_update_tree()
+
+## Keep unchanged nodes and only submit changed seams when the partition changes.
 func _update_tree() -> void:
 	var camera := get_viewport().get_camera_3d()
 	var target := to_local(camera.global_position) if camera else Vector3.ZERO
-	if focus.distance_squared_to(target) < 1.0:
+	var shadows_changed := shadow_setting != SHADOW_quality
+	if not shadows_changed and (levels == 0 or focus.distance_squared_to(target) < 1.0):
 		return
 	focus = target
-	leaves.clear()
-	visible_count = 0
+	shadow_setting = SHADOW_quality
+	partition.clear()
 	_visit(Rect2(Vector2.ZERO, Vector2.ONE), 0)
-	for i in visible_count:
-		var rect := leaves[i]
+	if not shadows_changed and leaves == partition.keys():
+		return
+	for rect in leaves:
+		if partition.has(rect):
+			continue
+		var node := active[rect]
+		node.hide()
+		pools[planes.find(node.mesh)].append(node)
+		active.erase(rect)
+		seams.erase(rect)
+	leaves.assign(partition.keys())
+	visible_count = leaves.size()
+	for rect in leaves:
+		var level := partition[rect]
+		var added := not active.has(rect)
+		if added:
+			active[rect] = _acquire_patch(rect, level)
+		var patch := active[rect]
+		if added or shadows_changed:
+			patch.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if levels - level < SHADOW_quality else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		var step := rect.size.x * 0.501
 		var center := rect.get_center()
-		# Distances in fine edge intervals between consecutive coarse vertices.
 		var strides := Vector4(
 			_edge_stride(center + Vector2.LEFT * step, rect.size.x),
 			_edge_stride(center + Vector2.RIGHT * step, rect.size.x),
 			_edge_stride(center + Vector2.UP * step, rect.size.x),
 			_edge_stride(center + Vector2.DOWN * step, rect.size.x))
-		patches[i].set_instance_shader_parameter("edge_strides", strides)
-	for i in range(visible_count, patches.size()):
-		patches[i].hide()
+		if added or seams[rect] != strides:
+			patch.set_instance_shader_parameter("edge_strides", strides)
+			seams[rect] = strides
+		if added:
+			patch.show()
 
-## A coarser neighbour spans this entire edge. Finer neighbours stitch themselves.
+## Check only aligned ancestors of the adjacent cell. Equal or finer edges need no stitch.
 func _edge_stride(point: Vector2, width: float) -> float:
-	for rect in leaves:
-		if rect.size.x > width and rect.has_point(point):
-			return rect.size.x / width
+	var size := width * 2.0
+	while size <= 1.0:
+		if partition.has(Rect2((point / size).floor() * size, Vector2.ONE * size)):
+			return size / width
+		size *= 2.0
 	return 1.0
 
-## Split near the camera using distance to the patch bounds in metres.
+## Collect the target leaves without changing any render nodes.
 func _visit(rect: Rect2, level: int) -> void:
 	var center := (rect.get_center() - Vector2.ONE * 0.5) * metres
 	var size := rect.size * metres
@@ -244,20 +435,47 @@ func _visit(rect: Rect2, level: int) -> void:
 		for offset in [Vector2.ZERO, Vector2.RIGHT, Vector2.DOWN, Vector2.ONE]:
 			_visit(Rect2(rect.position + offset * rect.size * 0.5, rect.size * 0.5), level + 1)
 		return
-	if visible_count == patches.size():
-		var node := MeshInstance3D.new()
-		node.material_override = material
-		node.extra_cull_margin = SNOW_MAX_HEIGHT
-		node.gi_mode = snow_mesh.gi_mode
-		add_child(node)
-		patches.append(node)
-	leaves.append(rect)
-	var patch := patches[visible_count]
-	visible_count += 1
+	partition[rect] = level
+
+## Bind depth-specific resources once, normally while loading the field.
+func _make_patch(level: int) -> MeshInstance3D:
+	var patch := MeshInstance3D.new()
+	patch.hide()
 	patch.mesh = planes[level]
+	patch.material_override = material
+	patch.extra_cull_margin = SNOW_MAX_HEIGHT
+	patch.gi_mode = snow_mesh.gi_mode
+	patch.set_instance_shader_parameter("patch_extent", region.size / (1 << level))
+	patch.set_instance_shader_parameter("lod_level", levels - level)
+	add_child(patch)
+	patches.append(patch)
+	return patch
+
+## Reposition only a newly visible patch. Unusual aspect ratios may exceed the reserve.
+func _acquire_patch(rect: Rect2, level: int) -> MeshInstance3D:
+	var patch: MeshInstance3D = _make_patch(level) if pools[level].is_empty() else pools[level].pop_back()
+	var center := (rect.get_center() - Vector2.ONE * 0.5) * metres
 	patch.position = Vector3(center.x, 0, center.y)
 	patch.set_instance_shader_parameter("UV_local_coordinates", local_to_atlas_uv(rect.position))
-	patch.set_instance_shader_parameter("patch_extent", rect.size * region.size)
-	patch.set_instance_shader_parameter("lod_level", levels - level)
-	patch.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if levels - level < SHADOW_quality else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	patch.show()
+	return patch
+
+## Deprecated viewport-era visual stamp. The atlas manager schedules the draw.
+func snow_compression_event(local_uv: Vector2, radius: float, depth: float = 1.0) -> Error:
+	return GPU_snow_compression_event(local_uv, radius, depth)
+
+## Deprecated synchronous CPU-only stamp.
+func CPU_snow_compression_event(local_uv: Vector2, radius: float, depth: float) -> Error:
+	CPU_snow_compression_event_radial(local_uv, radius, depth)
+	return OK
+
+## Deprecated downsampling hook. Shapes already use native sample spacing.
+func CPU_create_low_res_heightmap() -> void:
+	CPU_collision_update()
+
+## Deprecated publication hook.
+func update_collision() -> void:
+	CPU_collision_update()
+
+## Deprecated queue drain for callers that require immediate physics.
+func flush_queued_compression_events() -> void:
+	CPU_collision_update()

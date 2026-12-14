@@ -13,8 +13,9 @@ Instance `snow/scenes/unified_snow.tscn` for either a field or a snippet. Use un
 | metres | Physical X/Z size centered on the body. Use positive multiples of spacing. |
 | pixels | Rect2i in atlas pixels, exclusive end. Empty size claims the full atlas. Allocate disjoint rectangles manually. A 6 m tile can use 128 × 128 or any fitting resolution. |
 | levels, segments | Maximum split depth and mesh intervals per axis. Use levels = 0 for a single snippet. The default field splits down to 6 m patches. |
-| spacing, chunk_cells | Collision interval in metres and maximum intervals per shape edge. Defaults give a 385 × 385 grid with 144 independently writable shapes. |
-| no_collision, collision_update_ratio | Disable physics for decorative surfaces or set ticks between uploads. The prototype applies CPU events on the main thread. The inherited use_thread switch belongs to legacy tiles. |
+| prewarm_per_level | Reserve up to 36 render nodes per depth by default, capped by the number of possible leaves there. Zero trades lower startup memory for allocations during motion. |
+| spacing, chunk_cells | Collision interval in metres and maximum intervals per shape edge. Defaults give a 385 × 385 grid with 36 independently writable shapes with 64 cells per side. |
+| no_collision, collision_update_ratio | Disable physics for decorative surfaces or set ticks between uploads. Set use_thread to schedule multi-chunk work on Godot’s worker pool. A single chunk runs inline. |
 | source_material, snap_border | Copy the source ShaderMaterial and its artistic values. Pin the exterior ring of mesh and collision vertices to zero metres. Internal mesh edges stay free. |
 
 ## Data flow
@@ -25,15 +26,41 @@ The mesh pool and collision shapes share one Snow_Tile body. Player movement, sc
 2. GPU_snow_compression_event passes the center, two UV half extents, strength, operation and clip rectangle to request_region_stamp. request_stamp covers the full atlas for legacy callers. _pack_stamps writes 32 bytes per record. _apply_pending_stamps bounds each dispatch and orders overlapping writes. snow-stamp.glsl checks pixel_end after workgroup rounding and measures distance in ellipse coordinates.
 3. At normalized distance d below one, influence is smoothstep(0, 1, 1 − d). Compression takes the maximum of the old value and the weighted strength. Accumulation subtracts weighted strength down to zero. Physical height is 2 × (1 − compression) metres. Legacy CPU grids use collision-local units and receive the corresponding scaled amount once per intersected tile.
 4. _ambient_accumulate_step applies uniform snowfall. _smooth_atlas_step blends R32F into R8 using smoothing_speed and dampen_factor, then copies the target on the last settling frame. _generate_atlas_mipmaps downsamples the R8 levels. snow-mipmap-r32f.glsl is outside this active path. snow_depth clamps sampling to interior texels at the chosen mip. The shader uses patch_extent and UV_local_coordinates for each leaf and surface_bounds for the full body.
-5. CPU_queue_event_radial edits only grid points inside the footprint. _apply_weather integrates pending blizzard height before stamps and scheduled uploads. _flush_shapes copies dirty regions into HeightMapShape3D.map_data, converting metres to local units. Adjacent shapes share edge samples. TMP_CPU_heightmap_reset fills the grid and refreshes all shapes.
-6. _update_tree revisits the camera every six ticks after at least one metre of movement. _visit recursively splits near rectangles, reusing planes by level and patches by traversal order. _edge_stride finds the coarser neighbour for each edge. The vertex shader interpolates between its displaced endpoints to join the two resolutions.
+5. CPU_queue_event_radial uses _queue_stamp to bound the stamp in global sample coordinates. _apply_weather puts any outstanding snowfall before the next stamp. _dispatch bins the queue into the intersected chunks. _append preserves order and schedules a chunk once. Each Batch.Chunk owns its own row-major height array, including repeated edge samples. The two copies use identical global coordinates and the same sequence of edits. No full-size CPU grid is needed in gameplay.
+6. Batch.run calls Chunk.stamp for radial edits and Chunk.snow for ambient accumulation. A positive strength compresses, a negative strength refills and zero reach indicates uniform snowfall. Height is stored in shape-local units, with ceiling equal to maximum metres divided by sample spacing. Chunk.interior excludes pinned borders. Saturated chunks skip weather until compression. Each group uses up to four workers and touches no scene or physics resources.
+7. _physics_process polls for completion. _join publishes changed buffers to HeightMapShape3D.map_data on the main thread and removes only the submitted prefix from queued_events. Later stamps stay queued. One group per field can run at a time. TMP_CPU_heightmap_reset and _exit_tree join and discard outstanding results. Chunk.reset restores samples and pins exterior edges.
+8. _update_tree checks every six ticks after one metre of movement or a shadow setting change. _visit builds the target partition. Unchanged rectangles keep their nodes. _make_patch binds depth-specific uniforms once and _acquire_patch reuses hidden nodes from the matching pool. _edge_stride checks aligned ancestors across each edge. Only changed strides are uploaded. The vertex shader interpolates between displaced endpoints to join resolutions.
+
+## Compatibility
+
+The unified body remains a Snow_Tile. Existing player step, move, explosion, automatic depth, stormball and scoop calls require no script changes. Both on_accumulative_exposion and on_accumulative_explosion work. SnowSurfaceManager queries surface_half_extents for rectangular bounds. CPU_important_update forces a synchronous drain at the next physics tick. Calls to CPU_collision_update, the old low-resolution builders and deprecated update_collision also wait. Normal scheduled updates can incur a further physics tick or more while workers finish.
+
+Deprecated snow_compression_event is visual only, CPU_snow_compression_event is synchronous and CPU only, and flush_queued_compression_events publishes collision edits. These use the atlas diameter convention. Old viewport baking, debug grid spawning, shear and the fixed 13 × 13 reduced array are outside the unified path. The snow_map_CPU property lazily assembles a cached snapshot of **published** heights in metres for readers. Treat it as read-only. Repeatedly reading it after each upload recreates the full grid. Prefer raycasts or the relevant chunk’s published shape. Migrating an arena still requires replacing the grid and reserving atlas rectangles.
+
+Run scenes/snow_chunk_test.tscn in a debug build with the snow autoloads enabled. It checks retained nodes, coverage and edge strides against exhaustive search, normal job completion, synchronous/threaded equality, stamps arriving during a batch, forced publication, reset and deletion during work, partial chunks, snippet borders and legacy storage.
 
 ## Measurements and limits
 
 Godot 4.7.1, Forward+ Metal, M5 Pro, isolated add-on run. Reset to 25% height. Apply twelve calls at rate 0.002 and one at 20, each with a 24 m diameter at 60 physics ticks/s. After settling, sample along X at 0, 4, 8 and 12 m. CPU heights were 1.1675, 0.9944, 0.6730 and 0.5000 m. Raycasts agreed within 0.000001 m. Nearest R32F texels were within 0.7 mm and R8 samples within 2 mm at both resolutions. Quantization, grid interpolation, LOD and smoothing during active stamps can produce larger visible differences.
 
-The batch took about 9 ms total for 13 CPU events and about 1.1 ms to publish 16 of 144 chunks. Four camera poses selected 40, 58, 1 and 13 leaves with full area coverage. A three-tile legacy test submitted one GPU stamp and returned equal shared-edge heights. These are isolated samples. Full matches, multiplayer, visual seam inspection and comparative frame timings remain unmeasured.
+GPU parity was rechecked with 64-cell chunks after the worker refactor. The chunk regression scene checks CPU results. A separate local comparison used Godot 4.7.1 Metal at 4K atlas resolution on the same M5 Pro. Each median covers 15 trials with a reset to 25% height outside timing. Legacy used 256 six-metre tiles with the existing worker function dispatched via a three-worker group for timing. The first unified comparison used 144 chunks of 32 cells per side with up to four workers. Completion measures elapsed time including scheduling, math and shape publication, excluding rendering. These are isolated pipeline timings with different collision resolutions and worker budgets.
 
-Full-field weather still visits every collision sample and shape. At 4K each full-frame smoothing and mip pass processes four times the pixels of 2K. Profile sustained weather separately from local footprints. The next CPU experiment should track chunks below full height and skip saturated regions. The next GPU experiment should track dirty rectangles across settling frames and propagate their bounds down the mip chain.
+| Workload | Legacy completion | Unified completion | Unified submission | Unified publication |
+| --- | ---: | ---: | ---: | ---: |
+| 13 storm stamps at rate 0.002, diameter 24 m | 17.81 ms | 2.90 ms | 0.081 ms | 0.098 ms |
+| 1 cm ambient refill across the field | 4.57 ms | 2.15 ms | 0.042 ms | 0.732 ms |
+| One step at (3, 0, 3) | 0.084 ms | 0.012 ms | 0.011 ms | under 0.001 ms |
+
+A 200-frame replay moved the camera one metre per frame at Y = 9 and Z = 12, forcing a tree check each frame at 480 × 320. Median tree CPU time fell from 0.617 to 0.093 ms and p95 from 1.022 to 0.483 ms. Frame intervals still peaked around 19 ms. Full-match stutter and multiplayer remain unverified.
+
+Repeating this workload with 16 and 64 cells per side favored **64** for the default 96 m field. Explicit scene overrides still take precedence.
+
+| Cells per side | Shapes | Storm total | Weather total | Weather publication | Step total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 16 | 576 | 3.73 ms | 8.93 ms | 7.04 ms | 0.022 ms |
+| 32 | 144 | 2.90 ms | 2.15 ms | 0.732 ms | 0.012 ms |
+| 64 | 36 | 2.70 ms | 1.59 ms | 0.288 ms | 0.014 ms |
+
+Legacy weather publication took 0.319 ms. Smaller chunks reduce work per local edit but increase shape count. Staggering shape uploads would need a way to keep shared edges synchronized. At 4K smoothing and mip passes process four times the pixels of 2K. Profile dirty rectangles across settling frames and down the mip chain separately.
 
 Godot references include [HeightMapShape3D](https://docs.godotengine.org/en/stable/classes/class_heightmapshape3d.html) and [compute dispatch and resource management](https://docs.godotengine.org/en/stable/tutorials/shaders/compute_shaders.html).

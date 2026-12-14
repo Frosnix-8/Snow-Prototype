@@ -53,7 +53,16 @@ const TO_ATLAS_UV_RADIUS_RATIO := UV_REDUCTOR_RATIO * UV_RATIO
 
 #region CPU side snow height map
 @export_category("CPU")
-var snow_map_CPU : PackedFloat32Array
+## Native grid for legacy stamps, or a cached metre snapshot on unified surfaces.
+var _cpu_grid: PackedFloat32Array
+## Legacy callers retain array access. Avoid property lookups in the legacy stamp loop.
+var snow_map_CPU: PackedFloat32Array:
+	get:
+		if _cpu_grid.is_empty() and uses_chunk_collisions():
+			_cpu_grid = _chunk_snapshot()
+		return _cpu_grid
+	set(value):
+		_cpu_grid = value
 var snow_map_CPU_reduced : PackedFloat32Array
 @export var no_collision:bool = false
 @export var use_thread : bool = true
@@ -348,6 +357,10 @@ func CPU_force_blizzard_collisions_update() -> void:
 	
 ##to be called by a worker thread.
 static func CPU_workerthread_compute_pending_events(user : Snow_Tile) -> void:
+	# Unified surfaces own their worker groups and publish on the main thread.
+	if user.uses_chunk_collisions():
+		user.call_deferred("CPU_collision_update")
+		return
 	user.CPU_grid_thread_mutex_instance_queue.lock()
 	var q : Array[Dictionary] = user.queued_events.duplicate()
 	user.queued_events.clear()
@@ -457,8 +470,8 @@ func CPU_snow_compression_event_radial(local_uv : Vector2, radius: float, depth 
 				if dist < falloff_radius:
 					var influence : float = smoothstep(0.0, 1.0, 1.0 - (dist / falloff_radius))
 					var idx : int = gy * grid_res + gx
-					var target_height : float = clamp(snow_map_CPU[idx] + depth * influence, 0.0, full_height)
-					snow_map_CPU[idx] = max(snow_map_CPU[idx], target_height)
+					var target_height : float = clamp(_cpu_grid[idx] + depth * influence, 0.0, full_height)
+					_cpu_grid[idx] = max(_cpu_grid[idx], target_height)
 		return Rect2i(min_x, min_y, max_x - min_x, max_y - min_y)
 		
 	for gy in range(min_y, max_y + 1):
@@ -469,7 +482,7 @@ func CPU_snow_compression_event_radial(local_uv : Vector2, radius: float, depth 
 				var influence : float = smoothstep(0.0, 1.0, 1.0 - (dist / falloff_radius))
 				var idx : int = gy * grid_res + gx
 				var target_height : float = clamp(full_height * (1.0 - depth * influence), 0.0, full_height)
-				snow_map_CPU[idx] = min(snow_map_CPU[idx], target_height)
+				_cpu_grid[idx] = min(_cpu_grid[idx], target_height)
 
 	return Rect2i(min_x, min_y, max_x - min_x, max_y - min_y)
 
@@ -551,6 +564,18 @@ func world_to_tile_uv(world_position : Vector3) -> Vector2:
 ##returns the UV coordinates in the atlas's scope.
 func local_to_atlas_uv(local_UV : Vector2) -> Vector2:
 	return UV_position + (local_UV * UV_RATIO)
+
+## Chunked subclasses can expose a lazily assembled read-only snapshot.
+func _chunk_snapshot() -> PackedFloat32Array:
+	return PackedFloat32Array()
+
+## Identify grids that must bypass fixed-size worker downsampling.
+func uses_chunk_collisions() -> bool:
+	return false
+
+## Horizontal half-size for radius queries, overridden by rectangular fields.
+func surface_half_extents() -> Vector2:
+	return Vector2.ONE * (TILE_SIZE * 0.5)
 
 func exceeds_current_tile(radius: float, local_uv: Vector2) -> bool:
 	var rad : float = radius / (TILE_SIZE * 2.0)
