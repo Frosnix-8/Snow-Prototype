@@ -1,25 +1,43 @@
-[gd_scene format=3]
+[gd_scene format=3 uid="uid://btiv6i1d6kq36"]
 
 [ext_resource type="PackedScene" path="res://addons/dynamic-interactible-snow/snow/scenes/unified_snow.tscn" id="1_body"]
-[ext_resource type="Script" path="res://addons/dynamic-interactible-snow/snow/scripts/snow_experiment.gd" id="2_demo"]
+[ext_resource type="Script" uid="uid://bl5uqnawap3kr" path="res://addons/dynamic-interactible-snow/snow/scripts/snow_experiment.gd" id="2_demo"]
+[ext_resource type="Material" uid="uid://bcevsp0b8lo6k" path="res://addons/dynamic-interactible-snow/snow/snow meshes/snow-shader-material.tres" id="3_2plhg"]
 
-[node name="SnowExperiment" type="Node3D"]
+[node name="SnowExperiment" type="Node3D" unique_id=891511118]
 script = ExtResource("2_demo")
 
-[node name="Camera" type="Camera3D" parent="."]
-position = Vector3(44, 9, 12)
-rotation = Vector3(-0.55, 0, 0)
+[node name="Camera" type="Camera3D" parent="." unique_id=340514727]
+transform = Transform3D(1, 0, 0, 0, 0.8525245, 0.52268726, 0, -0.52268726, 0.8525245, 44, 9, 12)
 
-[node name="Sun" type="DirectionalLight3D" parent="."]
-rotation = Vector3(-0.85, 0.6, 0)
+[node name="Sun" type="DirectionalLight3D" parent="." unique_id=1984436256]
+transform = Transform3D(0.8253356, -0.42420486, 0.3726545, 0, 0.6599831, 0.7512804, -0.5646425, -0.6200585, 0.54470754, 0, 0, 0)
 
-[node name="Field" parent="." instance=ExtResource("1_body")]
-texels_per_square_metre = 348.1956
+[node name="Field" parent="." unique_id=140839883 instance=ExtResource("1_body")]
+metres = Vector2(96, 96)
+texels_per_square_metre = 348.0
 protect_density = true
+pixels = Rect2i(0, 0, 0, 0)
+snap_border = true
+source_material = ExtResource("3_2plhg")
+levels = 3
+geomorph = true
+segments = 64
+prewarm_per_level = 0
+spacing = 0.25
+chunk_cells = 64
 
-[node name="Snippet" parent="." instance=ExtResource("1_body")]
-position = Vector3(52, 0, 0)
+[node name="Snippet" parent="." unique_id=1477053702 instance=ExtResource("1_body")]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 52, 0, 0)
 metres = Vector2(6, 10)
 texels_per_square_metre = 1600.0
+protect_density = false
+pixels = Rect2i(0, 0, 0, 0)
 snap_border = true
+source_material = ExtResource("3_2plhg")
 levels = 0
+geomorph = true
+segments = 64
+prewarm_per_level = 36
+spacing = 0.25
+chunk_cells = 64

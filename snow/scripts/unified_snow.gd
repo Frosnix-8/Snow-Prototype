@@ -288,6 +288,28 @@ func GPU_snow_compression_event(local_uv: Vector2, radius: float, depth: float =
 	SnowComputeManager.request_region_stamp(local_to_atlas_uv(local_uv), region.size * (0.5 * radius) / metres, depth, int(use_accumulate), pixels)
 	return OK
 
+## Use foot height to check contact, while keeping the stamp target independent of prior compression.
+func on_player_step(world_position: Vector3, collision_height: float = -999.0, visualonly: bool = false) -> void:
+	_stamp_player_contact(world_position, collision_height, 0.7, 0.4, visualonly)
+
+func on_player_move(world_position: Vector3, collision_height: float = -999, visualonly: bool = false, disable_limit: bool = false) -> void:
+	_stamp_player_contact(world_position, collision_height, 1.7, 0.85 if disable_limit else 0.5, visualonly)
+
+func _stamp_player_contact(world_position: Vector3, collision_height: float, diameter: float, depth: float, visualonly: bool) -> void:
+	if collision_height != -999.0 and _local_height_at(world_position, collision_height) > SNOW_MAX_HEIGHT:
+		return
+	var mode := eventmodes.visual if visualonly else eventmodes.normal
+	on_compression_event(world_position, depth, diameter, mode)
+
+func _local_height_at(world_position: Vector3, world_height: float) -> float:
+	return to_local(Vector3(world_position.x, world_height, world_position.z)).y
+
+## Convert the requested surface height directly to compression.
+@rpc("any_peer", "call_local", "reliable")
+func on_compression_event_auto_depth(world_position: Vector3, collision_height: float, radius: float, mode: eventmodes = eventmodes.normal, disable_propagate: bool = false) -> void:
+	var depth := clampf(1.0 - _local_height_at(world_position, collision_height) / SNOW_MAX_HEIGHT, 0.0, 1.0)
+	on_compression_event(world_position, depth, radius, mode, disable_propagate)
+
 ## Integrate the storm rate once for both representations.
 func on_accumulate_event(world_position: Vector3, radius: float, accumulation_intensity: float = 0.005, visualonly: bool = false, _is_large_event: bool = false) -> void:
 	var amount := maxf(0.0, accumulation_intensity * get_physics_process_delta_time())
