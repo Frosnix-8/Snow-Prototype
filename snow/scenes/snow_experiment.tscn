@@ -14,11 +14,12 @@ rotation = Vector3(-0.55, 0, 0)
 rotation = Vector3(-0.85, 0.6, 0)
 
 [node name="Field" parent="." instance=ExtResource("1_body")]
-pixels = Rect2i(0, 0, 1792, 1792)
+texels_per_metre = 18.66
+protect_density = true
 
 [node name="Snippet" parent="." instance=ExtResource("1_body")]
 position = Vector3(52, 0, 0)
 metres = Vector2(6, 10)
-pixels = Rect2i(1792, 0, 256, 384)
+texels_per_metre = 40.0
 snap_border = true
 levels = 0

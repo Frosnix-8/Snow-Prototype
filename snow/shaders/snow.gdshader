@@ -7,6 +7,8 @@ uniform sampler2D snow_curve_intensity;
 uniform float max_height : hint_range(0.0, 2.0, 0.1) = 2.0;
 // Leaf center in body-local X/Z metres. Legacy meshes keep their own transforms.
 instance uniform vec2 patch_center = vec2(0.0);
+// Leaf footprint in local metres for matching coarse edge distances.
+instance uniform vec2 leaf_size = vec2(0.0);
 // Atlas UV origin and extent of this mesh. Zero extent selects legacy tile_scale.
 instance uniform vec2 patch_extent = vec2(0.0);
 // Complete surface bounds (min UV, max UV), shared by every quadtree leaf.
@@ -17,6 +19,10 @@ uniform bool snap_border = false;
 instance uniform vec4 edge_strides = vec4(1.0);
 // Number of intervals along a leaf edge, used to locate matching coarse vertices.
 uniform float patch_segments = 64.0;
+// Zero disables morphing on snippets, legacy surfaces and opted-out fields.
+uniform float morph_levels = 0.0;
+// Camera distance in metres at which the root can replace all its children.
+uniform float root_distance = 1.0;
 // Detail repeats per atlas UV unit, zero selects the original tile mapping.
 uniform vec2 detail_repeats = vec2(0.0);
 instance uniform vec2 UV_local_coordinates = vec2(0.0,0.0);
@@ -235,13 +241,53 @@ float vertex_height(vec2 uv) {
 	return sample_snow_height(uv);
 }
 
+// Reconstruct the triangle of a coarser PlaneMesh. Godot splits each cell
+// between (1,0) and (0,1). Sampling that diagonal also preserves pinned edges.
+float grid_height(vec2 uv, float level) {
+	vec2 step_uv = (surface_bounds.zw - surface_bounds.xy) /
+		(patch_segments * exp2(morph_levels - level));
+	vec2 cell = (uv - surface_bounds.xy) / step_uv;
+	vec2 corner = surface_bounds.xy + floor(cell) * step_uv;
+	vec2 f = fract(cell);
+	if (f.x + f.y > 1.0) {
+		corner += step_uv;
+		step_uv = -step_uv;
+		f = vec2(1.0) - f;
+	}
+	return (1.0 - f.x - f.y) * vertex_height(corner)
+		+ f.x * vertex_height(corner + vec2(step_uv.x, 0.0))
+		+ f.y * vertex_height(corner + vec2(0.0, step_uv.y));
+}
+
+// All leaves use the same camera and distance function, including shadow passes.
+// Blend in the last quarter of each split radius. A stitched edge evaluates
+// its neighbour's minimum LOD at both endpoints before linear interpolation.
+float morph_height(vec2 uv, vec3 offset_m, float minimum_lod) {
+	if (morph_levels == 0.0 || minimum_lod >= morph_levels) {
+		return vertex_height(uv);
+	}
+	float distance_m = length(offset_m);
+	float ratio = distance_m / root_distance;
+	float level = clamp(floor(log2(max(ratio, 0.00001))) + morph_levels, minimum_lod, morph_levels);
+	float base = level == minimum_lod ? vertex_height(uv) : grid_height(uv, level);
+	if (level == morph_levels) {
+		return base;
+	}
+	float weight = smoothstep(0.75, 1.0, ratio * exp2(morph_levels - level - 1.0));
+	if (weight == 0.0) {
+		return base;
+	}
+	return mix(base, grid_height(uv, level + 1.0), weight);
+}
+
 void vertex() {
 	// Project shared vertices through a single model-view matrix for the entire field.
 	VERTEX.xz += patch_center;
 	vec2 UV_local = (UV * (patch_extent.x > 0.0 ? patch_extent : vec2(tile_scale))) + UV_local_coordinates;
 	vec3 local_up = normalize((inverse(MODEL_MATRIX) * vec4(0.0, 1.0, 0.0, 0.0)).xyz);
 	
-	float final_height = vertex_height(UV_local);
+	vec3 offset_m = VERTEX - (inverse(MODEL_MATRIX) * MAIN_CAM_INV_VIEW_MATRIX[3]).xyz;
+	float final_height;
 	// On a fine edge interpolate between the same two displaced vertices as its neighbour.
 	float stride = UV.x == 0.0 ? edge_strides.x : (UV.x == 1.0 ? edge_strides.y : 1.0);
 	bool vertical = stride > 1.0;
@@ -252,7 +298,14 @@ void vertex() {
 		float fraction = fract((vertical ? UV.y : UV.x) * patch_segments / stride);
 		vec2 step_uv = (vertical ? vec2(0.0, patch_extent.y) : vec2(patch_extent.x, 0.0)) * stride / patch_segments;
 		vec2 start_uv = UV_local - step_uv * fraction;
-		final_height = mix(vertex_height(start_uv), vertex_height(start_uv + step_uv), fraction);
+		vec2 step_m = (vertical ? vec2(0.0, 1.0) : vec2(1.0, 0.0)) * leaf_size * stride / patch_segments;
+		vec3 delta_m = vec3(step_m.x, 0.0, step_m.y);
+		vec3 start_m = offset_m - delta_m * fraction;
+		float neighbour = float(lod_level) + log2(stride);
+		final_height = mix(morph_height(start_uv, start_m, neighbour),
+			morph_height(start_uv + step_uv, start_m + delta_m, neighbour), fraction);
+	} else {
+		final_height = morph_height(UV_local, offset_m, float(lod_level));
 	}
 	VERTEX = VERTEX + local_up * final_height;
 	

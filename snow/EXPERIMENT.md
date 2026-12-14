@@ -1,6 +1,6 @@
 # Unified snow prototype
 
-Run `snow/scenes/snow_experiment.tscn` with F6 in Snowballing using Forward+. Arrow keys move the camera. Hold left click to compress or right click to refill. The field starts with a depression near the raised rectangular patch. The demo's _enter_tree scales both pixel rectangles before registration, _ready makes the depressions, and _physics_process raycasts on layer 8.
+Run `snow/scenes/snow_experiment.tscn` with F6 in Snowballing using Forward+. Arrow keys move the camera. Hold left click to compress or right click to refill. The field starts with a depression near the raised rectangular patch. The demo's _ready makes the depressions and _physics_process raycasts on layer 8.
 
 ## Setup
 
@@ -11,12 +11,23 @@ Instance `snow/scenes/unified_snow.tscn` for either a field or a snippet. Use un
 | Property | Meaning |
 | --- | --- |
 | metres | Physical X/Z size centered on the body. Use positive multiples of spacing. |
-| pixels | Rect2i in atlas pixels, exclusive end. Empty size claims the full atlas. Allocate disjoint rectangles manually. A 6 m tile can use 128 × 128 or any fitting resolution. |
+| texels_per_metre | Set a positive density for each field or snippet. Each requested dimension is rounded up to a whole pixel. Zero retains the old pixel reservation, which defaults to the full atlas. |
+| protect_density | Preserve this surface’s requested density when space runs out. May be enabled on several surfaces. |
+| pixels, effective_density | Runtime rectangle with exclusive end and actual X/Z texels per metre. The stored pixels property still loads old scenes. |
+| geomorph | Blend mesh heights toward the next coarser triangle surface as the camera moves away. Enabled by default for fields with levels above zero. |
 | levels, segments | Maximum split depth and mesh intervals per axis. Use levels = 0 for a single snippet. The default field splits down to 6 m patches. |
 | prewarm_per_level | Reserve up to 36 render nodes per depth by default, capped by the number of possible leaves there. Zero trades lower startup memory for allocations during motion. |
 | spacing, chunk_cells | Collision interval in metres and maximum intervals per shape edge. Defaults give a 385 × 385 grid with 36 independently writable shapes with 64 cells per side. |
 | no_collision, collision_update_ratio | Disable physics for decorative surfaces or set ticks between uploads. Set use_thread to schedule multi-chunk work on Godot’s worker pool. A single chunk runs inline. |
 | source_material, snap_border | Copy the source ShaderMaterial and its artistic values. Pin the exterior ring of mesh and collision vertices to zero metres. Internal mesh edges stay free. |
+
+## Allocating an arena
+
+Set **Texels Per Metre** on every new surface and enable **Protect Density** on the main field. The demo uses 18.66 on the protected 96 × 96 m field (1792 × 1792 pixels) and 40 on the flexible 6 × 10 m platform (240 × 400 pixels). Both requests fit at 2K. Selecting 4K leaves more room for other surfaces at the same density. A 96 m field at 22 texels/m needs 2112 pixels along each axis and cannot be protected at 2K.
+
+UnifiedSnow._enter_tree collects the scene in LAYOUT_GROUP. The first _ready calls _plan_layout before any materials bind. The planner in scripts/snow_atlas_layout.gd reserves existing rectangles first. Its plan method places protected requests before flexible requests, ignoring scene order between those groups. _pack tries longest sides first without rotating surfaces. _cut splits intersecting free rectangles and removes contained ones. On overflow, a bounded binary search reduces both axes of all flexible requests by a common scale. This is a packing heuristic and may leave unused space. Actual density varies slightly because of rounding.
+
+Check effective_density or the reduction warnings to see what fit. An impossible protected layout rejects the incoming batch with an error. If even one pixel per flexible surface cannot fit, unplaced surfaces report allocation_failed and remain disabled. Group programmatically spawned surfaces under a detached parent, then add that parent once. Previously initialized surfaces stay fixed to preserve footprints. A later spawn only competes for remaining space. To change the original priorities, reload the layout and reset snow. Run scenes/snow_layout_test.tscn at both resolutions to exercise overflow, multiple protected surfaces, late additions and impossible requests.
 
 ## Data flow
 
@@ -35,13 +46,15 @@ The mesh pool and collision shapes share one Snow_Tile body. Player movement, sc
 
 Pooled meshes stay at the field origin. Moving a reused node previously caused physics interpolation to draw it between two unrelated leaves for part of a tick. The shader adds patch_center in local metres before displacement so all leaves share the same model-view transform. _acquire_patch sets the matching custom_aabb from the leaf footprint and maximum displacement so the renderer can still cull individual meshes. Legacy meshes use a zero offset. vertex_height applies snap_border to coarse endpoints before edge interpolation.
 
+With geomorph enabled, morph_levels stores the maximum subdivision depth and root_distance is the root split radius. morph_height uses the main camera even in shadow passes. It blends through the final quarter of each split radius. grid_height reconstructs the coarser PlaneMesh triangles on the surface UV grid. A fine edge uses leaf_size to compute the same camera distances as its neighbour at both endpoints. This adds vertex texture reads during blending. Disable geomorph for an A/B comparison. Collision samples and quadtree scheduling stay fixed.
+
 Run scenes/snow_seam_test.tscn with physics interpolation enabled, a graphical renderer and --fixed-fps 120 at 60 physics ticks per second. It moves sideways at 12 m/s across a five-level field with prewarming disabled and several craters. A 240 × 160 viewport checks each rendered frame for exposed magenta background. On Metal the 2K replay detected gaps in 12 of 453 frames before the fix and zero after. The 4K replay also passed. This checks visible holes within the field. Fine detail may still change when a coarser mesh replaces a finer mesh.
 
 ## Compatibility
 
 The unified body remains a Snow_Tile. Existing player step, move, explosion, automatic depth, stormball and scoop calls require no script changes. Both on_accumulative_exposion and on_accumulative_explosion work. SnowSurfaceManager queries surface_half_extents for rectangular bounds. CPU_important_update forces a synchronous drain at the next physics tick. Calls to CPU_collision_update, the old low-resolution builders and deprecated update_collision also wait. Normal scheduled updates can incur a further physics tick or more while workers finish.
 
-Deprecated snow_compression_event is visual only, CPU_snow_compression_event is synchronous and CPU only, and flush_queued_compression_events publishes collision edits. These use the atlas diameter convention. Old viewport baking, debug grid spawning, shear and the fixed 13 × 13 reduced array are outside the unified path. The snow_map_CPU property lazily assembles a cached snapshot of **published** heights in metres for readers. Treat it as read-only. Repeatedly reading it after each upload recreates the full grid. Prefer raycasts or the relevant chunk’s published shape. Migrating an arena still requires replacing the grid and reserving atlas rectangles.
+Deprecated snow_compression_event is visual only, CPU_snow_compression_event is synchronous and CPU only, and flush_queued_compression_events publishes collision edits. These use the atlas diameter convention. Old viewport baking, debug grid spawning, shear and the fixed 13 × 13 reduced array are outside the unified path. The snow_map_CPU property lazily assembles a cached snapshot of **published** heights in metres for readers. Treat it as read-only. Repeatedly reading it after each upload recreates the full grid. Prefer raycasts or the relevant chunk’s published shape. Migrating an arena still requires replacing the grid and choosing surface densities.
 
 Run scenes/snow_chunk_test.tscn in a debug build with the snow autoloads enabled. It checks retained nodes, coverage and edge strides against exhaustive search, normal job completion, synchronous/threaded equality, stamps arriving during a batch, forced publication, reset and deletion during work, partial chunks, snippet borders and legacy storage.
 

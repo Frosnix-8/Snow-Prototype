@@ -1,12 +1,6 @@
 extends Node3D
 ## Run this scene directly. Move with arrows, compress with left click, refill with right.
 
-## Scale both reservations with the selected atlas before child initialization.
-func _enter_tree() -> void:
-	var factor := SnowComputeManager.atlas_resolution >> 11
-	for body in [$Field, $Snippet]:
-		body.pixels = Rect2i(body.pixels.position * factor, body.pixels.size * factor)
-
 ## Start with a visible depression on each surface.
 func _ready() -> void:
 	$Field.on_explosion(Vector3(43, 0, 0), 14.0, 0.9)

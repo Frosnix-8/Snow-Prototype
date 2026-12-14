@@ -3,14 +3,20 @@ extends Snow_Tile
 
 ## Local X/Z dimensions in metres. Use multiples of the collision spacing.
 @export var metres := Vector2(96, 96)
-## Pixel origin and size in the shared atlas. Zero size reserves the entire atlas.
-@export var pixels := Rect2i()
+## Requested texels per world metre, independent of atlas resolution. Zero keeps legacy pixels.
+@export_range(0, 512, 0.01, "or_greater") var texels_per_metre := 0.0
+## Preserve this request on overflow. Multiple bodies may be protected.
+@export var protect_density := false
+## Resolved rectangle. Legacy scenes with zero density can still specify a fixed reservation.
+@export_storage var pixels := Rect2i()
 ## Force the outer row of vertices and collision samples to the base plane.
 @export var snap_border := false
 ## Source shader parameters are copied once, including custom art settings.
 @export var source_material: ShaderMaterial = preload("../snow meshes/snow-shader-material.tres")
 ## Maximum quadtree splits. Zero gives a single rectangular snippet.
 @export_range(0, 7) var levels := 4
+## Blend toward parent triangles with camera distance before the tree swaps meshes.
+@export var geomorph := true
 ## Number of intervals along each edge of a leaf.
 @export_range(8, 128, 8) var segments := 64
 ## Reserve render nodes per depth during loading. Zero grows the pool on demand.
@@ -38,6 +44,39 @@ var visible_count := 0
 var focus := Vector3.INF
 ## Collision resources indexed by integer chunk coordinates.
 var shapes: Dictionary[Vector2i, HeightMapShape3D] = {}
+## Startup planner shared by the entering surfaces.
+const Layout = preload("snow_atlas_layout.gd")
+## Group populated before the first child becomes ready, including nested siblings.
+const LAYOUT_GROUP := &"_unified_snow_atlas"
+## Lock reservations once assigned so later spawns cannot move live snow.
+var layout_planned := false
+## Actual X/Z texels per metre after fitting and integer rounding.
+var effective_density := Vector2.ZERO
+## Failed reservations never submit stamps to another body's pixels.
+var allocation_failed := false
+
+## Collect all descendants of the entering scene before binding any GPU regions.
+func _enter_tree() -> void:
+	add_to_group(LAYOUT_GROUP)
+
+## Assign reservations together. Runtime additions use the unoccupied space.
+func _plan_layout(side: int) -> void:
+	var bodies := get_tree().get_nodes_in_group(LAYOUT_GROUP)
+	var layout := Layout.plan(bodies, side)
+	for body in bodies:
+		if body.layout_planned:
+			continue
+		body.layout_planned = true
+		if not layout.has(body):
+			body.allocation_failed = true
+			body.remove_from_group(LAYOUT_GROUP)
+			push_error("Cannot fit snow surface %s in %d atlas. Check protected densities and fixed rectangles." % [body.get_path(), side])
+			continue
+		body.pixels = layout[body]
+		body.effective_density = Vector2(body.pixels.size) / body.metres
+		if minf(body.effective_density.x, body.effective_density.y) + 0.00001 < body.texels_per_metre:
+			push_warning("Snow %s reduced from %s to %s texels/m" % [body.get_path(), body.texels_per_metre, body.effective_density])
+
 ## Validate the reservation before allocating physics or render resources.
 func _ready() -> void:
 	if pending_position.y > -9999:
@@ -46,11 +85,9 @@ func _ready() -> void:
 	coliision.disabled = true
 	set_physics_process(false)
 	var side := SnowComputeManager.atlas_resolution
-	var atlas := Rect2i(Vector2i.ZERO, Vector2i.ONE * side)
-	if pixels.size == Vector2i.ZERO:
-		pixels = atlas
-	if not pixels.has_area() or not atlas.encloses(pixels):
-		push_error("Snow rectangle outside atlas: %s" % pixels)
+	if not layout_planned:
+		_plan_layout(side)
+	if allocation_failed:
 		return
 	for other in SnowSurfaceManager.Tiles:
 		if other.get_script() != get_script() or pixels.intersects(other.pixels):
@@ -68,6 +105,9 @@ func _ready() -> void:
 	material.set_shader_parameter("surface_bounds", Vector4(region.position.x, region.position.y, region.end.x, region.end.y))
 	material.set_shader_parameter("snap_border", snap_border)
 	material.set_shader_parameter("patch_segments", float(segments))
+	material.set_shader_parameter("morph_levels", float(levels) if geomorph else 0.0)
+	if geomorph and levels > 0:
+		material.set_shader_parameter("root_distance", sqrt(metres.length_squared() * 0.5))
 	material.set_shader_parameter("detail_repeats", metres / TILE_SIZE / region.size)
 	for level in levels + 1:
 		var plane := PlaneMesh.new()
@@ -236,6 +276,8 @@ func local_to_atlas_uv(local_UV: Vector2) -> Vector2:
 
 ## Preserve the public diameter convention and constrain writes to this reservation.
 func GPU_snow_compression_event(local_uv: Vector2, radius: float, depth: float = 1.0, use_accumulate: bool = false) -> Error:
+	if allocation_failed:
+		return ERR_UNCONFIGURED
 	SnowComputeManager.request_region_stamp(local_to_atlas_uv(local_uv), region.size * (0.5 * radius) / metres, depth, int(use_accumulate), pixels)
 	return OK
 
@@ -268,7 +310,7 @@ func CPU_snow_compression_event_radial(local_uv: Vector2, radius: float, depth: 
 ## Keep the legacy event keys alongside precomputed grid coordinates for routing.
 func _queue_stamp(local_uv: Vector2, radius: float, depth: float, accumulate: bool) -> Rect2i:
 	var empty := Rect2i(0, 0, -1, -1)
-	if no_collision or radius <= 0 or depth <= 0:
+	if allocation_failed or no_collision or radius <= 0 or depth <= 0:
 		return empty
 	_apply_weather()
 	var center := local_uv * Vector2(cells)
@@ -444,6 +486,7 @@ func _make_patch(level: int) -> MeshInstance3D:
 	patch.mesh = planes[level]
 	patch.material_override = material
 	patch.gi_mode = snow_mesh.gi_mode
+	patch.set_instance_shader_parameter("leaf_size", metres / (1 << level))
 	patch.set_instance_shader_parameter("patch_extent", region.size / (1 << level))
 	patch.set_instance_shader_parameter("lod_level", levels - level)
 	add_child(patch)
