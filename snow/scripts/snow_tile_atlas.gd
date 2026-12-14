@@ -82,7 +82,7 @@ const LOD_3_DIST : float = 32.0 * 32.0
 const LOD_4_DIST : float = 64.0 * 64.0
 const LOD_5_DIST : float = 128.0 * 128.0
 const LOD_6_DIST : float = 256.0 * 256.0
-var resolution_factor : float = 1.0
+static var resolution_factor : float = 1.0
 const FHD_FACTOR : float = 1.0
 const QHD_FACTOR : float = 1.0 + 1.0/3.0
 const UHD_FACTOR : float = 2.0
@@ -113,7 +113,7 @@ func _ready() -> void:
 	prepare_material_static()
 	prepare_LOD_factor()
 	SnowSurfaceManager.register_tile(self)
-
+	get_viewport().size_changed.connect(_on_size_changed)
 	#checks
 	if global_rotation != Vector3.ZERO:
 		no_collision = true
@@ -126,8 +126,10 @@ func _ready() -> void:
 	debug_propagate()
 	prepare_shear_transform()
 	
-
+var resfactorready : bool = false
 func prepare_LOD_factor() -> void:
+	if resfactorready:
+		return
 	var resolution : Vector2i = DisplayServer.window_get_size(0)
 	var render_scale : float = get_viewport().scaling_3d_scale
 	match resolution.y * render_scale:
@@ -143,7 +145,7 @@ func prepare_LOD_factor() -> void:
 		_:
 			var proportion_factor: float = (resolution.y * render_scale) / 1080.0
 			resolution_factor = proportion_factor
-	
+	resfactorready = true
 
 	
 	
@@ -151,6 +153,8 @@ func prepare_LOD_factor() -> void:
 		
 			
 func _physics_process(delta: float) -> void:
+	#material_setup = false
+	#prepare_material_static()
 	ticks += 1
 	if instances_updating_collisions_this_frame != 0:
 		instances_updating_collisions_this_frame = 0
@@ -239,9 +243,9 @@ func prepare_material_UV() -> void:
 static var material_setup : bool = false
 static func prepare_material_static() -> void:
 	if material_setup == false:
-		print("set snow")
+		#print("set snow")
+		print("[SNOW] setup materials for snow.")
 		snow_mesh_material.set_shader_parameter("snow_tex", SnowComputeManager.displayed_atlas_texture_wrapper)
-		
 		snow_mesh_material.set_shader_parameter("max_height", SNOW_MAX_HEIGHT)
 		material_setup = true
 
@@ -253,7 +257,7 @@ func prepare_collisions() -> void:
 	coliision.shape = shape
 
 func prepare_neighbors() -> void:
-	print("preparing neighbors.")
+	#print("preparing neighbors.")
 	var pos : Vector3i = position.round()
 	for x : Snow_Tile in SnowSurfaceManager.Tiles:
 		if x == self:
@@ -267,7 +271,7 @@ func prepare_neighbors() -> void:
 		if x_neightbor and z_neightbor:
 			snow_tile_neightbors.append(x)
 			
-	prints(self.name, " found ", snow_tile_neightbors.size(), " neighbors.")
+	#prints(self.name, " found ", snow_tile_neightbors.size(), " neighbors.")
 
 
 var LOD: int = 0
@@ -875,3 +879,7 @@ func _get_camera_3d() -> Camera3D:
 func _get_camera_distance() -> float:
 	cached_distance_to_cam = _get_camera_3d().global_position.distance_squared_to(global_position)
 	return cached_distance_to_cam
+
+func _on_size_changed() -> void:
+	resfactorready = false
+	prepare_LOD_factor()

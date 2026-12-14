@@ -102,7 +102,7 @@ func debug_toggle_snow_storm(rate: float = 0.1, force: int = 0) -> bool:
 ##begins slowly accumulating snow.
 @rpc("authority", "call_remote", "reliable")
 func activate_snow_storm(rate: float = 0.1) -> void:
-	print("starting snow blizzard")
+	#print("starting snow blizzard")
 
 	if multiplayer.has_multiplayer_peer() and is_multiplayer_authority():
 		activate_snow_storm.rpc(rate)
@@ -114,7 +114,7 @@ func activate_snow_storm(rate: float = 0.1) -> void:
 
 @rpc("authority", "call_remote", "reliable")
 func deactivate_snow_storm() -> void:
-	print("stopping snow blizzard")
+	#print("stopping snow blizzard")
 	blizzard_active = false
 	SnowComputeManager.ambient_accumulation_enabled = false
 	if multiplayer.has_multiplayer_peer() and is_multiplayer_authority():

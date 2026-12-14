@@ -14,6 +14,8 @@ var ACCUMULATE_SHADER : RDShaderFile
 
 ## High precision source atlas (R32F, no mips). Stamps write here.
 var atlas_texture : RID
+## Debug only. Wraps the R32F source atlas so it can be shown in a TextureRect.
+var atlas_texture_wrapper : Texture2DRD = Texture2DRD.new()
 ## 8-bit mipmapped texture the snow material samples. It interpolates towards the atlas.
 var displayed_atlas_texture : RID
 ## Created once and never replaced, so materials holding it stay valid.
@@ -55,13 +57,13 @@ const OP_MAX_COMPRESS : int = 0
 const OP_ACCUMULATE : int = 1
 ## Frames the smoothing and mip passes keep running after the last change, so the display can converge.
 ## Raise it if the displayed snow stops short of the atlas, lower it to save more GPU time.
-const SETTLE_FRAMES : int = 1
+const SETTLE_FRAMES : int = 3
 
 var pending_stamps: Array[Dictionary] = []
 var settle_frames_left : int = 0
 
-var smoothing_speed : float = 1.0
-var dampen_factor : float = 15.0
+var smoothing_speed : float = 0.4
+var dampen_factor : float = 4.0
 
 # Called when the node enters the scene tree for the first time.
 func _ready() -> void:
@@ -137,7 +139,7 @@ func _create_atlas(initial_value: float = 0.0) -> void:
 
 	var view := RDTextureView.new()
 	atlas_texture = rd.texture_create(fmt, view)
-
+	atlas_texture_wrapper.texture_rd_rid = atlas_texture
 	var initial_data := PackedByteArray()
 	initial_data.resize(ATLAS_RESOLUTION * ATLAS_RESOLUTION * 4) # 4 bytes/pixel. resize() already zero-fills.
 	if initial_value != 0.0:
@@ -415,7 +417,7 @@ func _smooth_atlas_step(delta: float) -> void:
 	if not smoothing_uniform_set.is_valid():
 		return
 
-	var frame_speed : float = 1.0 - pow(1.0 - smoothing_speed, delta * 60.0)
+	var frame_speed : float = 1.0 - pow(1.0 - clampf(smoothing_speed, 0.0, 1.0), delta * 60.0)
 
 	var push_constant := PackedByteArray()
 	push_constant.resize(8)
