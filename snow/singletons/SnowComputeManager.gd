@@ -59,13 +59,116 @@ const OP_ACCUMULATE : int = 1
 ## The final pass copies the target exactly before R8 quantization.
 const SETTLE_FRAMES : int = 3
 
+## A 64-pixel edge maps to exactly one pixel at the coarsest display mip.
+const REGION_SIDE := 1 << (MIP_LEVELS - 1)
+## Bound command recording overhead when many stamps fragment the atlas.
+const REGION_LIMIT := 12
+## Newest first. Each generation contains disjoint, aligned base-level rectangles.
+var history: Array[Array] = []
+## Disjoint destinations for the current smoothing pass and all six reductions.
+var regions: Array[Rect2i] = []
+## Rectangles at or after this index need an exact final conversion.
+var exact_start := 0
+## Reference path for profiling and comparing the previous global settling behavior.
+var regional_updates := true
+
 ## Ordered writes drained into one storage buffer each active frame.
 var pending_stamps: Array[Dictionary] = []
 ## Remaining display updates including the final exact conversion.
 var settle_frames_left : int = 0
 
+## Fraction of the damped gap blended per 60 Hz frame.
 var smoothing_speed : float = 0.4
+## Reduces the initial movement for large height differences.
 var dampen_factor : float = 4.0
+
+## Invalidate all display levels after atlas initialization, a reset or global snowfall.
+func _invalidate_all() -> void:
+	history.clear()
+	history.append([Rect2i(Vector2i.ZERO, Vector2i.ONE * atlas_resolution)])
+	settle_frames_left = SETTLE_FRAMES
+
+## Expand the clipped stamp to whole mip footprints. Merge overlapping work once.
+func _mark_region(bounds: Rect2i) -> void:
+	var current := history[0]
+	var start := bounds.position / REGION_SIDE * REGION_SIDE
+	var end := (bounds.end + Vector2i.ONE * (REGION_SIDE - 1)) / REGION_SIDE * REGION_SIDE
+	var area := Rect2i(start, end - start)
+	var i := 0
+	while i < current.size():
+		var other: Rect2i = current[i]
+		if other.encloses(area):
+			return
+		var combined := area.merge(other)
+		if area.intersects(other) or combined.get_area() <= area.get_area() + other.get_area():
+			area = combined
+			current.remove_at(i)
+			i = 0
+		else:
+			i += 1
+	if current.size() >= REGION_LIMIT:
+		_invalidate_all()
+	else:
+		current.append(area)
+		settle_frames_left = SETTLE_FRAMES
+
+## Remove an already covered rectangle from an older update without double blending.
+## Top and bottom span the source width. Side strips cover only the overlap's rows.
+func _subtract(source: Rect2i, cover: Rect2i, output: Array[Rect2i]) -> void:
+	var cut := source.intersection(cover)
+	if not cut.has_area():
+		output.append(source)
+		return
+	if source.position.y < cut.position.y:
+		output.append(Rect2i(source.position.x, source.position.y, source.size.x, cut.position.y - source.position.y))
+	if source.end.y > cut.end.y:
+		output.append(Rect2i(source.position.x, cut.end.y, source.size.x, source.end.y - cut.end.y))
+	if source.position.x < cut.position.x:
+		output.append(Rect2i(source.position.x, cut.position.y, cut.position.x - source.position.x, cut.size.y))
+	if source.end.x > cut.end.x:
+		output.append(Rect2i(cut.end.x, cut.position.y, source.end.x - cut.end.x, cut.size.y))
+
+## Newer stamps own overlapping pixels. Older areas finish even during continuous play.
+func _plan_regions() -> void:
+	regions.clear()
+	for age in history.size():
+		var covered := regions.size()
+		for rect: Rect2i in history[age]:
+			if covered == 0:
+				regions.append(rect)
+				continue
+			var pieces: Array[Rect2i] = [rect]
+			for i in covered:
+				if not regions[i].intersects(rect):
+					continue
+				var remainder: Array[Rect2i] = []
+				for piece in pieces:
+					_subtract(piece, regions[i], remainder)
+				pieces = remainder
+				if pieces.is_empty():
+					break
+			regions.append_array(pieces)
+			if regions.size() > REGION_LIMIT:
+				# Restart settling for the full surface so no last conversion is lost.
+				_invalidate_all()
+				settle_frames_left -= 1
+				regions.assign([Rect2i(Vector2i.ZERO, Vector2i.ONE * atlas_resolution)])
+				exact_start = 1
+				return
+		if age < SETTLE_FRAMES - 1:
+			exact_start = regions.size()
+
+## Encode base or mip coordinates as an inclusive start and exclusive end.
+## Round dispatch counts up to 8x8. The shader rejects padding at small mips.
+func _dispatch_region(list: int, rect: Rect2i, mip: int, params: PackedByteArray) -> void:
+	var start := rect.position / (1 << mip)
+	var end := rect.end / (1 << mip)
+	params.encode_s32(0, start.x)
+	params.encode_s32(4, start.y)
+	params.encode_s32(8, end.x)
+	params.encode_s32(12, end.y)
+	rd.compute_list_set_push_constant(list, params, params.size())
+	rd.compute_list_dispatch(list, (end.x - start.x + 7) >> 3, (end.y - start.y + 7) >> 3, 1)
 
 # Called when the node enters the scene tree for the first time.
 func _ready() -> void:
@@ -137,9 +240,7 @@ func _create_atlas(initial_value: float = 0.0) -> void:
 	# Clear on the device to avoid encoding millions of floats during match resets.
 	rd.texture_clear(atlas_texture, Color(initial_value, 0, 0), 0, 1, 0, 1)
 	pending_stamps.clear()
-
-	# The display must catch up with the new atlas contents.
-	settle_frames_left = SETTLE_FRAMES
+	_invalidate_all()
 
 ## Sets up the 8-bit mipmapped texture the material samples. Created once.
 func _create_displayed_atlas() -> void:
@@ -154,6 +255,9 @@ func _create_displayed_atlas() -> void:
 		| RenderingDevice.TEXTURE_USAGE_CAN_UPDATE_BIT
 	)
 
+	# The debug regression scene reads every mip. Release builds need no readback.
+	if OS.is_debug_build():
+		fmt.usage_bits |= RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT
 	var view := RDTextureView.new()
 	displayed_atlas_texture = rd.texture_create(fmt, view)
 
@@ -276,9 +380,10 @@ func _generate_atlas_mipmaps() -> void:
 	for mip in range(1, MIP_LEVELS):
 		rd.compute_list_bind_uniform_set(list, mip_uniform_sets[mip - 1], 0)
 
-		@warning_ignore("integer_division")
-		var groups: int = (atlas_resolution >> mip) / 8
-		rd.compute_list_dispatch(list, groups, groups, 1)
+		var params := PackedByteArray()
+		params.resize(16)
+		for rect in regions:
+			_dispatch_region(list, rect, mip, params)
 
 		# Make the destination mip visible to the next dispatch.
 		rd.compute_list_add_barrier(list)
@@ -317,23 +422,24 @@ func generate_noise_map(seed_value: int, frequency: float = 0.01) -> void:
 	rd.compute_list_end()
 	noise_ready = true
 
-# Called every frame. 'delta' is the elapsed time since the previous frame.
+## Drain stamps in order, then update each touched display pixel once per frame.
 func _process(delta: float) -> void:
 	if not pending_stamps.is_empty():
+		if not regional_updates:
+			_invalidate_all()
 		_apply_pending_stamps()
-		settle_frames_left = SETTLE_FRAMES
-
-	_ambient_accumulate_step(delta)
 	if ambient_accumulation_enabled:
-		settle_frames_left = SETTLE_FRAMES
-
-	# Idle and settled: the displayed texture already matches the atlas, so skip both passes.
+		_ambient_accumulate_step(delta)
+		_invalidate_all()
 	if settle_frames_left <= 0:
 		return
 	settle_frames_left -= 1
-
+	_plan_regions()
 	_smooth_atlas_step(delta)
 	_generate_atlas_mipmaps()
+	history.push_front([])
+	if history.size() > SETTLE_FRAMES:
+		history.pop_back()
 
 ## Uploads all pending stamps once, then runs one small dispatch per stamp over its bounding box.
 func _apply_pending_stamps() -> void:
@@ -372,6 +478,8 @@ func _apply_pending_stamps() -> void:
 		if width <= 0 or height <= 0:
 			continue # stamp is entirely outside the atlas
 
+		if regional_updates and not ambient_accumulation_enabled:
+			_mark_region(Rect2i(min_x, min_y, width, height))
 		var push_constant: PackedByteArray = PackedByteArray()
 		push_constant.resize(16)
 		push_constant.encode_s32(0, min_x)
@@ -401,19 +509,17 @@ func _smooth_atlas_step(delta: float) -> void:
 	var frame_speed : float = 1.0 - pow(1.0 - clampf(smoothing_speed, 0.0, 1.0), delta * 60.0)
 
 	var push_constant := PackedByteArray()
-	push_constant.resize(8)
-	# Finish exactly at the R8 representation of the target on the last idle frame.
-	if settle_frames_left == 0:
-		frame_speed = 1.0
-	push_constant.encode_float(0, frame_speed)
-	push_constant.encode_float(4, dampen_factor if settle_frames_left > 0 else 0.0)
-
+	push_constant.resize(24)
+	push_constant.encode_float(16, frame_speed)
+	push_constant.encode_float(20, dampen_factor)
 	var list := rd.compute_list_begin()
 	rd.compute_list_bind_compute_pipeline(list, smoothing_pipeline)
 	rd.compute_list_bind_uniform_set(list, smoothing_uniform_set, 0)
-	rd.compute_list_set_push_constant(list, push_constant, push_constant.size())
-	@warning_ignore("integer_division")
-	rd.compute_list_dispatch(list, atlas_resolution / 8, atlas_resolution / 8, 1)
+	for i in regions.size():
+		if i == exact_start:
+			push_constant.encode_float(16, 1.0)
+			push_constant.encode_float(20, 0.0)
+		_dispatch_region(list, regions[i], 0, push_constant)
 	rd.compute_list_end()
 
 func _ambient_accumulate_step(delta: float) -> void:
@@ -446,6 +552,9 @@ func request_stamp(atlas_uv: Vector2, radius_uv: float, value: float, operation:
 ## Queue one normalized stamp clipped to an exclusive pixel rectangle.
 func request_region_stamp(uv: Vector2, radii: Vector2, value: float, operation: int, bounds: Rect2i) -> void:
 	if radii.x <= 0 or radii.y <= 0 or value <= 0:
+		return
+	bounds = bounds.intersection(Rect2i(Vector2i.ZERO, Vector2i.ONE * atlas_resolution))
+	if not bounds.has_area():
 		return
 	pending_stamps.append({&"uv": uv, &"radii": radii, &"value": value,
 			&"operation": operation, &"bounds": bounds})

@@ -61,6 +61,19 @@ Repeating this workload with 16 and 64 cells per side favored **64** for the def
 | 32 | 144 | 2.90 ms | 2.15 ms | 0.732 ms | 0.012 ms |
 | 64 | 36 | 2.70 ms | 1.59 ms | 0.288 ms | 0.014 ms |
 
-Legacy weather publication took 0.319 ms. Smaller chunks reduce work per local edit but increase shape count. Staggering shape uploads would need a way to keep shared edges synchronized. At 4K smoothing and mip passes process four times the pixels of 2K. Profile dirty rectangles across settling frames and down the mip chain separately.
+Legacy weather publication took 0.319 ms. Smaller chunks reduce work per local edit but increase shape count. Staggering shape uploads would need a way to keep shared edges synchronized. At 4K a full pass covers four times the pixels of 2K. Local updates now use the regional path below.
+
+## Regional display updates
+
+SnowComputeManager.regional_updates defaults to true. Set it to false before stamping to compare with the previous full-atlas behavior. The R32F stamp order, CPU heights and artistic material parameters are unchanged.
+
+- _mark_region expands a clipped stamp to REGION_SIDE (64) pixel boundaries. One block maps to one pixel in mip six. Overlapping rectangles and neighbours that form a solid rectangle merge. Independent stamps can remain far apart without processing the intervening snow.
+- history holds the current frame and up to two older generations. _plan_regions walks newest first. _subtract removes coverage already claimed by newer stamps. The resulting regions never overlap, so a pixel blends at most once per frame. exact_start marks the first rectangle on its third and final update. A stamp elsewhere no longer postpones this exact R32F to R8 conversion. Moving stamps can therefore look different during settling, particularly near block boundaries.
+- _dispatch_region writes the destination origin and exclusive end in mip pixels to the first 16 bytes of the push constants. Smoothing adds speed and damping at offsets 16 and 20. Both shaders discard padding from 8 × 8 workgroups. The 2 × 2 reduction uses aligned inputs, so no additional border is needed. A barrier separates each pair of dependent levels.
+- _invalidate_all restarts the full three-frame cycle after a reset, during global snowfall or when more than REGION_LIMIT (12) rectangles would be required. This bounds dispatch count and can reduce savings during dense play. Idle frames skip both passes.
+
+Run scenes/snow_region_test.tscn in a debug build at each atlas resolution. Debug textures allow readback for this test. The test hashes every byte across all seven levels for each selected frame. Both 2K and 4K matched the full-atlas reference during stationary settling and after motion, clipped overlapping stamps, atlas-edge hits, reset, fragmentation fallback and global snowfall. The single test stamp covered 128 × 128 display pixels at both resolutions, or about 0.098% of the 4K base level.
+
+An isolated 4K stress run on the same Metal device alternated compression and refill at UV (0.313, 0.493) with radius 0.007. It issued 96 complete update cycles per rendered frame at 480 × 320, with VSync disabled. After six warm-up frames, 30-frame median wall times were about 35 ms for full passes and 2–7 ms for regional passes across repeated runs. Extra CPU planning and dispatches can offset gains for scattered stamps. These wall times include submission and presentation and do not predict match FPS.
 
 Godot references include [HeightMapShape3D](https://docs.godotengine.org/en/stable/classes/class_heightmapshape3d.html) and [compute dispatch and resource management](https://docs.godotengine.org/en/stable/tutorials/shaders/compute_shaders.html).

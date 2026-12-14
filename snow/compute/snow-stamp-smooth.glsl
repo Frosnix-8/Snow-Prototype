@@ -7,14 +7,15 @@ layout(r32f, binding = 0) uniform image2D target_atlas;
 layout(r8, binding = 1) uniform image2D displayed_atlas;
 
 layout(push_constant) uniform Params {
+	ivec2 pixel_start; // destination origin in this level
+	ivec2 pixel_end;   // exclusive bound, before workgroup rounding
 	float smoothing_speed;
 	float dampen_factor;
 } params;
 
 void main() {
-	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-	ivec2 size = imageSize(target_atlas);
-	if (pixel.x >= size.x || pixel.y >= size.y) {
+	ivec2 pixel = params.pixel_start + ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(pixel, params.pixel_end))) {
 		return;
 	}
 	

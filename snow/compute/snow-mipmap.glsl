@@ -6,12 +6,14 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 0, binding = 0, r8) uniform readonly image2D source_image;
 layout(set = 0, binding = 1, r8) uniform writeonly image2D destination_image;
 
+layout(push_constant) uniform Params {
+	ivec2 pixel_start; // destination origin in this level
+	ivec2 pixel_end;   // exclusive bound, before workgroup rounding
+} params;
+
 void main() {
-	ivec2 dst = ivec2(gl_GlobalInvocationID.xy);
-
-	ivec2 dst_size = imageSize(destination_image);
-
-	if (dst.x >= dst_size.x || dst.y >= dst_size.y) {
+	ivec2 dst = params.pixel_start + ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(dst, params.pixel_end))) {
 		return;
 	}
 
