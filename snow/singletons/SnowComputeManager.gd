@@ -189,6 +189,7 @@ func _ready() -> void:
 	_create_atlas()
 	_create_displayed_atlas()
 	_create_ambient_uniform_set()
+	print("[SNOW] Atlas resolution %d × %d" % [atlas_resolution, atlas_resolution])
 
 ## Returns the texture the snow material should sample.
 func get_snow_display_texture() -> Texture2DRD:
