@@ -3,8 +3,15 @@ extends Snow_Tile
 
 ## Local X/Z dimensions in metres. Use multiples of the collision spacing.
 @export var metres := Vector2(96, 96)
-## Requested texels per world metre, independent of atlas resolution. Zero keeps legacy pixels.
-@export_range(0, 512, 0.01, "or_greater") var texels_per_metre := 0.0
+## Requested texels per square metre. 1600 gives 40 samples per metre on each axis.
+## Zero retains the legacy pixels reservation.
+@export_range(0, 262144, 0.0001, "or_greater", "suffix:texels/m²") var texels_per_square_metre := 0.0
+## Compatibility alias for older saved scenes and scripts using linear density.
+var texels_per_metre: float:
+	get:
+		return sqrt(texels_per_square_metre)
+	set(value):
+		texels_per_square_metre = value * value
 ## Preserve this request on overflow. Multiple bodies may be protected.
 @export var protect_density := false
 ## Resolved rectangle. Legacy scenes with zero density can still specify a fixed reservation.
@@ -50,8 +57,8 @@ const Layout = preload("snow_atlas_layout.gd")
 const LAYOUT_GROUP := &"_unified_snow_atlas"
 ## Lock reservations once assigned so later spawns cannot move live snow.
 var layout_planned := false
-## Actual X/Z texels per metre after fitting and integer rounding.
-var effective_density := Vector2.ZERO
+## Actual texels per square metre after fitting and integer rounding.
+var effective_density := 0.0
 ## Failed reservations never submit stamps to another body's pixels.
 var allocation_failed := false
 
@@ -73,9 +80,9 @@ func _plan_layout(side: int) -> void:
 			push_error("Cannot fit snow surface %s in %d atlas. Check protected densities and fixed rectangles." % [body.get_path(), side])
 			continue
 		body.pixels = layout[body]
-		body.effective_density = Vector2(body.pixels.size) / body.metres
-		if minf(body.effective_density.x, body.effective_density.y) + 0.00001 < body.texels_per_metre:
-			push_warning("Snow %s reduced from %s to %s texels/m" % [body.get_path(), body.texels_per_metre, body.effective_density])
+		body.effective_density = float(body.pixels.get_area()) / (body.metres.x * body.metres.y)
+		if body.effective_density + 0.00001 < body.texels_per_square_metre:
+			push_warning("Snow %s reduced from %s to %s texels/m²" % [body.get_path(), body.texels_per_square_metre, body.effective_density])
 
 ## Validate the reservation before allocating physics or render resources.
 func _ready() -> void:

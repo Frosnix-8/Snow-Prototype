@@ -10,7 +10,7 @@ static func plan(surfaces: Array, side: int) -> Dictionary:
 	var protected_sizes := {}
 	var flexible_sizes := {}
 	for body in surfaces:
-		if body.texels_per_metre == 0.0 or body.layout_planned:
+		if body.texels_per_square_metre == 0.0 or body.layout_planned:
 			var fixed: Rect2i = body.pixels
 			if fixed.size == Vector2i.ZERO:
 				fixed = atlas
@@ -22,7 +22,10 @@ static func plan(surfaces: Array, side: int) -> Dictionary:
 			placed[body] = fixed
 			_cut(free, fixed)
 			continue
-		var size: Vector2 = body.metres * body.texels_per_metre
+		# Square texels preserve the physical aspect ratio before pixel rounding.
+		if body.texels_per_square_metre < 0:
+			return {}
+		var size: Vector2 = body.metres * sqrt(body.texels_per_square_metre)
 		if not size.is_finite() or size.x <= 0 or size.y <= 0:
 			return {}
 		if body.protect_density:

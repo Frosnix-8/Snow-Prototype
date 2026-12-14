@@ -11,9 +11,9 @@ Instance `snow/scenes/unified_snow.tscn` for either a field or a snippet. Use un
 | Property | Meaning |
 | --- | --- |
 | metres | Physical X/Z size centered on the body. Use positive multiples of spacing. |
-| texels_per_metre | Set a positive density for each field or snippet. Each requested dimension is rounded up to a whole pixel. Zero retains the old pixel reservation, which defaults to the full atlas. |
+| texels_per_square_metre | Set a positive density for each field or snippet. Each requested dimension is rounded up to a whole pixel. Zero retains the old pixel reservation, which defaults to the full atlas. |
 | protect_density | Preserve this surface’s requested density when space runs out. May be enabled on several surfaces. |
-| pixels, effective_density | Runtime rectangle with exclusive end and actual X/Z texels per metre. The stored pixels property still loads old scenes. |
+| pixels, effective_density | Runtime rectangle with exclusive end and actual texels per square metre. The stored pixels property still loads old scenes. |
 | geomorph | Blend mesh heights toward the next coarser triangle surface as the camera moves away. Enabled by default for fields with levels above zero. |
 | levels, segments | Maximum split depth and mesh intervals per axis. Use levels = 0 for a single snippet. The default field splits down to 6 m patches. |
 | prewarm_per_level | Reserve up to 36 render nodes per depth by default, capped by the number of possible leaves there. Zero trades lower startup memory for allocations during motion. |
@@ -23,7 +23,9 @@ Instance `snow/scenes/unified_snow.tscn` for either a field or a snippet. Use un
 
 ## Allocating an arena
 
-Set **Texels Per Metre** on every new surface and enable **Protect Density** on the main field. The demo uses 18.66 on the protected 96 × 96 m field (1792 × 1792 pixels) and 40 on the flexible 6 × 10 m platform (240 × 400 pixels). Both requests fit at 2K. Selecting 4K leaves more room for other surfaces at the same density. A 96 m field at 22 texels/m needs 2112 pixels along each axis and cannot be protected at 2K.
+Set **Texels Per Square Metre** on every new surface and enable **Protect Density** on the main field. The demo uses 348.1956 on the protected 96 × 96 m field (1792 × 1792 pixels) and 1600 on the flexible 6 × 10 m platform (240 × 400 pixels). Both requests fit at 2K. Selecting 4K leaves more room for other surfaces at the same density. A 96 m field at 484 texels/m² needs 2112 pixels along each axis and cannot be protected at 2K.
+
+Multiply each side in metres by the square root of the density and round up. Quadruple the density to double both dimensions. Older scenes using texels_per_metre load through a compatibility setter that squares the value.
 
 UnifiedSnow._enter_tree collects the scene in LAYOUT_GROUP. The first _ready calls _plan_layout before any materials bind. The planner in scripts/snow_atlas_layout.gd reserves existing rectangles first. Its plan method places protected requests before flexible requests, ignoring scene order between those groups. _pack tries longest sides first without rotating surfaces. _cut splits intersecting free rectangles and removes contained ones. On overflow, a bounded binary search reduces both axes of all flexible requests by a common scale. This is a packing heuristic and may leave unused space. Actual density varies slightly because of rounding.
 
