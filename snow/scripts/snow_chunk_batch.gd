@@ -8,16 +8,18 @@ class Chunk:
 	var size: Vector2i
 	## Editable sample rectangle, excluding pinned outer vertices.
 	var interior: Rect2i
-	## Height ceiling in shape-local units and persistent row-major data.
+	## Heights are stored relative to snowfall at the time of the last edit.
+	## Untouched samples share a baseline, including partially filled resets.
 	var ceiling: float
-	var data := PackedFloat32Array()
+	var baseline: float
+	var snowfall := 0.0
+	var edits: Dictionary[int, float] = {}
+	var pinned := PackedInt32Array()
 	## Ordered stamps for this dispatch. A zero reach denotes uniform weather.
 	var events: Array[Vector4] = []
 	## True when weather may change the chunk or an upload is required, respectively.
 	var refillable := false
 	var changed := false
-	## All samples share one height until a stamp changes one of them.
-	var uniform_height := false
 
 	## Define the writable portion using global sample coordinates.
 	func _init(first: Vector2i, dimensions: Vector2i, bounds: Rect2i, maximum: float) -> void:
@@ -25,40 +27,55 @@ class Chunk:
 		size = dimensions
 		interior = Rect2i(origin, size).intersection(bounds)
 		ceiling = maximum
-		data.resize(size.x * size.y)
 
-	## Initialize all samples and pin only the outer boundary of a snippet.
 	func reset(compression: float) -> void:
-		data.fill(ceiling * (1.0 - compression))
+		baseline = ceiling * (1.0 - compression)
+		snowfall = 0.0
+		edits.clear()
+		pinned.clear()
 		if interior.size != size:
 			for z in size.y:
 				for x in size.x:
 					if not interior.has_point(origin + Vector2i(x, z)):
-						data[z * size.x + x] = 0.0
+						pinned.append(z * size.x + x)
 		refillable = compression > 0.0
-		uniform_height = interior.size == size
 		events.clear()
 
-	## Integrate snowfall and retire this chunk when its last depression fills.
+	## The worker only needs editable state. Border indices are immutable.
+	func snapshot() -> Chunk:
+		var copy := Chunk.new(origin, size, interior, ceiling)
+		copy.baseline = baseline
+		copy.snowfall = snowfall
+		copy.refillable = refillable
+		copy.edits = edits.duplicate()
+		copy.pinned = pinned
+		return copy
+
+	## Advance weather in event order without walking any samples.
 	func snow(amount: float) -> void:
 		if not refillable:
 			return
-		if uniform_height:
-			var height := minf(ceiling, data[0] + amount)
-			data.fill(height)
-			refillable = height < ceiling
-			changed = true
-			return
-		refillable = false
-		for z in range(interior.position.y, interior.end.y):
-			var row := (z - origin.y) * size.x - origin.x
-			for i in range(row + interior.position.x, row + interior.end.x):
-				var height := minf(ceiling, data[i] + amount)
-				data[i] = height
-				if height < ceiling:
-					refillable = true
+		snowfall += amount
 		changed = true
-		uniform_height = not refillable and interior.size == size
+		refillable = baseline + snowfall < ceiling or not edits.is_empty()
+
+	## Only physics publication needs a dense array. Retire edits once they
+	## reach the same height as the surrounding snow.
+	func collision_heights() -> PackedFloat32Array:
+		var heights := PackedFloat32Array()
+		heights.resize(size.x * size.y)
+		var background := minf(ceiling, baseline + snowfall)
+		heights.fill(background)
+		for index in pinned:
+			heights[index] = 0.0
+		for index in edits.keys():
+			var height := minf(ceiling, edits[index] + snowfall)
+			if height == background:
+				edits.erase(index)
+			else:
+				heights[index] = height
+		refillable = background < ceiling or not edits.is_empty()
+		return heights
 
 	## XY is the global sample center, Z the reach, W the signed normalized depth.
 	## Negative depth refills. Both copies of an edge use identical global coordinates.
@@ -79,13 +96,13 @@ class Chunk:
 					continue
 				var i := row + x
 				var amount := strength * smoothstep(0.0, 1.0, 1.0 - distance / reach)
-				var old := data[i]
+				var stored: float = edits.get(i, baseline)
+				var old := minf(ceiling, stored + snowfall)
 				var height := minf(ceiling, old + amount) if refill else minf(old, maxf(0.0, ceiling - amount))
 				if height != old:
-					data[i] = height
+					edits[i] = height - snowfall
 					changed = true
 					refillable = true
-					uniform_height = false
 
 ## Each index is scheduled exactly once and owns its chunk until the group joins.
 var work: Array[Chunk] = []
@@ -93,7 +110,7 @@ var work: Array[Chunk] = []
 ## Execute the ordered stream without reading any mutable state from the body.
 func run(index: int) -> void:
 	var chunk := work[index]
-	chunk.changed = false
+	# A fresh snapshot may already carry leading snowfall from dispatch.
 	for event in chunk.events:
 		if event.z == 0.0:
 			chunk.snow(event.w)

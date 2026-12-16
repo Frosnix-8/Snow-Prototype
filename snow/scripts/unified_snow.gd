@@ -58,7 +58,7 @@ var texels_per_metre: float:
 		if Engine.is_editor_hint() and is_node_ready():
 			metres = _grid_size()
 ## Maximum number of intervals along a collision chunk edge.
-@export_range(4, 512) var chunk_cells := 64
+@export_range(4, 512) var chunk_cells := 48
 
 ## Dimensions in intervals. The shared grid includes one extra row and column.
 var cells: Vector2i
@@ -259,12 +259,15 @@ func _build_shapes() -> void:
 			var origin := Vector2i(x, z)
 			var size := (cells - origin).min(Vector2i.ONE * chunk_cells)
 			var shape := HeightMapShape3D.new()
-			shape.map_width = size.x + 1
-			shape.map_depth = size.y + 1
+			# Jolt falls back to a triangle mesh for rectangular or tiny maps.
+			# Anchor the first sample and pad only toward positive X/Z.
+			var side_cells := maxi(3, maxi(size.x, size.y))
+			shape.map_width = side_cells + 1
+			shape.map_depth = side_cells + 1
 			var node := CollisionShape3D.new()
 			node.shape = shape
 			node.scale = Vector3.ONE * spacing
-			var center := (Vector2(origin) + Vector2(size) * 0.5) * spacing - metres * 0.5
+			var center := (Vector2(origin) + Vector2.ONE * side_cells * 0.5) * spacing - metres * 0.5
 			node.position = Vector3(center.x, 0, center.y)
 			add_child(node)
 			shapes[origin / chunk_cells] = shape
@@ -280,46 +283,47 @@ var batch: Batch
 var group_id := -1
 ## Latest worker results waiting for their turn on the main thread.
 var pending_shapes: Dictionary[Vector2i, bool] = {}
-## Snapshot of the pending keys for this pass, so distant chunks get a turn.
-var upload_pass: Array[Vector2i] = []
-const UPLOADS_PER_TICK := 2
-
-## Prefix of queued_events owned by the active batch until publication.
+## Only the submitted prefix belongs to the running worker batch.
 var submitted := 0
-## Per-chunk prefix already published by a scoop, relative to queued_events.
-var local_prefix: Dictionary[Vector2i, int] = {}
-var scoop_chunks: Dictionary[Vector2i, bool] = {}
+## Hints are short-lived. Only pending_shapes owns the publication backlog.
+var scoop_hints: Dictionary[Vector2i, bool] = {}
+var last_upload: Dictionary[Vector2i, int] = {}
+var upload_turn := 0
+const BACKGROUND_INTERVAL := 8
 
 ## A reset is a barrier. Discard old results before replacing all buffers.
 func TMP_CPU_heightmap_reset(value: float) -> void:
 	_join(false)
 	snow_map_CPU = PackedFloat32Array()
 	queued_events.clear()
-	local_prefix.clear()
-	scoop_chunks.clear()
+	last_upload.clear()
+	upload_turn = 0
 	pending_shapes.clear()
-	upload_pass.clear()
+	scoop_hints.clear()
 	pending_blizzard_accumulation = 0.0
 	for key in chunks:
 		var chunk := chunks[key]
 		chunk.reset(value)
-		shapes[key].map_data = chunk.data
+		_upload_heights(key)
 	collisions_changed = false
 	CPU_important_update = false
 
-## Collect only finished jobs during gameplay. An urgent scoop can force publication.
+## Collect only finished jobs during gameplay.
 func _physics_process(delta: float) -> void:
 	ticks += 1
 	if group_id >= 0 and WorkerThreadPool.is_group_task_completed(group_id):
 		_join()
 	if SnowSurfaceManager.blizzard_active and not no_collision:
 		pending_blizzard_accumulation += SnowSurfaceManager.blizzard_accumulation_rate * delta * SNOW_MAX_HEIGHT
-	_publish_scoop_chunks()
 	if CPU_important_update:
 		CPU_collision_update()
 	elif ticks % maxi(1, collision_update_ratio) == 0 and group_id < 0:
 		_dispatch()
-	_publish_background_shapes()
+		# Separate dispatch and shape rebuilds unless every tick is a dispatch.
+		if collision_update_ratio <= 1:
+			_publish_background_shapes()
+	else:
+		_publish_background_shapes()
 	if ticks % 6 == 0:
 		_update_tree()
 
@@ -336,31 +340,36 @@ func _dispatch() -> void:
 		return
 	batch = Batch.new()
 	submitted = queued_events.size()
-	var inputs: Dictionary[Vector2i, Array] = {}
+	var inputs: Dictionary[Vector2i, Batch.Chunk] = {}
+	# Fold weather only until a chunk receives its first stamp. From then
+	# on, the worker must see every refill in order between stamps.
+	var weather := 0.0
 	for i in submitted:
 		var event := queued_events[i]
-		var bounds: Rect2i = event.get(&"bounds", Rect2i(Vector2i.ZERO, cells))
+		var operation := _chunk_event(event)
+		if operation.z == 0.0:
+			weather += operation.w
+			for active_chunk in batch.work:
+				active_chunk.events.append(operation)
+			continue
+		var bounds: Rect2i = event.bounds
 		var first := _first_chunk(bounds)
 		var last := _last_chunk(bounds)
 		for z in range(first.y, last.y + 1):
 			for x in range(first.x, last.x + 1):
 				var key := Vector2i(x, z)
-				if i < local_prefix.get(key, 0):
-					continue
-				var source := chunks[key]
-				if event.has(&"weather") and not source.refillable and not inputs.has(key):
-					continue
 				if not inputs.has(key):
-					inputs[key] = []
-				inputs[key].append(_chunk_event(event))
-	for key in inputs:
-		var source := chunks[key]
-		var copy := Batch.Chunk.new(source.origin, source.size, source.interior, source.ceiling)
-		copy.data = source.data.duplicate()
-		copy.refillable = source.refillable
-		copy.uniform_height = source.uniform_height
-		copy.events.assign(inputs[key])
-		batch.work.append(copy)
+					var copy := chunks[key].snapshot()
+					if weather > 0.0:
+						copy.snow(weather)
+					inputs[key] = copy
+					batch.work.append(copy)
+				inputs[key].events.append(operation)
+	if weather > 0.0:
+		for key in chunks:
+			if not inputs.has(key) and chunks[key].refillable:
+				chunks[key].snow(weather)
+				pending_shapes[key] = true
 	var count := batch.work.size()
 	if use_thread and count > 1:
 		group_id = WorkerThreadPool.add_group_task(batch.run, count, mini(4, count), false, "Snow chunks")
@@ -380,41 +389,9 @@ func _chunk_event(event: Dictionary) -> Vector4:
 		return Vector4(0, 0, 0, event.weather)
 	return event.stamp
 
-## Include both copies of a shared edge when the ray samples a boundary cell.
-func request_scoop_collision_update(world_point: Vector3) -> void:
-	if (queued_events.is_empty() and pending_shapes.is_empty()) or cells.x <= 0 or cells.y <= 0:
-		return
-	var point := to_local(world_point)
-	var sample := (Vector2(point.x, point.z) / spacing + Vector2(cells) * 0.5).floor()
-	var cell := Vector2i(sample).clamp(Vector2i.ZERO, cells - Vector2i.ONE)
-	var bounds := Rect2i(cell, Vector2i.ONE)
-	var first := _first_chunk(bounds)
-	var last := _last_chunk(bounds)
-	for z in range(first.y, last.y + 1):
-		for x in range(first.x, last.x + 1):
-			scoop_chunks[Vector2i(x, z)] = true
-
-func _publish_scoop_chunks() -> void:
-	if scoop_chunks.is_empty():
-		return
-	_apply_weather()
-	for key in scoop_chunks:
-		var chunk := chunks[key]
-		chunk.changed = false
-		for i in range(local_prefix.get(key, 0), queued_events.size()):
-			var event := queued_events[i]
-			if event.has(&"weather"):
-				chunk.snow(event.weather)
-			else:
-				var bounds: Rect2i = event.bounds
-				var first := _first_chunk(bounds)
-				var last := _last_chunk(bounds)
-				if key.x >= first.x and key.y >= first.y and key.x <= last.x and key.y <= last.y:
-					chunk.stamp(event.stamp)
-		local_prefix[key] = queued_events.size()
-		if chunk.changed or pending_shapes.has(key):
-			_publish_shape(key)
-	scoop_chunks.clear()
+## A ray is a scheduling hint only. Never wait for workers or replay edits here.
+func prioritize_scoop(world_point: Vector3) -> void:
+	_mark_nearby(world_point, spacing, scoop_hints)
 
 ## Join before accessing buffers. Only the main thread modifies physics resources.
 func _join(publish: bool = true) -> void:
@@ -427,64 +404,100 @@ func _join(publish: bool = true) -> void:
 		snow_map_CPU = PackedFloat32Array()
 		for chunk in batch.work:
 			var key := chunk.origin / chunk_cells
-			if local_prefix.get(key, 0) >= submitted:
-				continue
 			chunks[key] = chunk
 			if chunk.changed:
 				pending_shapes[key] = true
-	for key in local_prefix.keys():
-		var remaining: int = local_prefix[key] - submitted
-		if remaining > 0:
-			local_prefix[key] = remaining
-		else:
-			local_prefix.erase(key)
 	queued_events = queued_events.slice(submitted)
 	submitted = 0
 	batch = null
 	collisions_changed = not queued_events.is_empty()
 
+## NaN samples are holes. Keep worker data and gameplay bounds unpadded.
+func _upload_heights(key: Vector2i) -> void:
+	var shape := shapes[key]
+	var side := shape.map_width
+	var chunk := chunks[key]
+	var samples := chunk.collision_heights()
+	var width := chunk.size.x
+	if width < side:
+		var padded := PackedFloat32Array()
+		var holes := PackedFloat32Array()
+		holes.resize(side - width)
+		holes.fill(NAN)
+		for row in chunk.size.y:
+			padded.append_array(samples.slice(row * width, (row + 1) * width))
+			padded.append_array(holes)
+		samples = padded
+	if chunk.size.y < side:
+		var tail := PackedFloat32Array()
+		tail.resize(side * (side - chunk.size.y))
+		tail.fill(NAN)
+		samples.append_array(tail)
+	shape.map_data = samples
+
 func _publish_shape(key: Vector2i) -> void:
-	shapes[key].map_data = chunks[key].data
+	_upload_heights(key)
 	pending_shapes.erase(key)
 	snow_map_CPU = PackedFloat32Array()
 
-## Choose the closest pending chunks within each pass. New results coalesce
-## into the pending chunk, and repeated nearby updates cannot starve the rest.
+## Include both sides of seams without clamping off-field actors onto edge chunks.
+func _mark_nearby(world_point: Vector3, radius: float, keys: Dictionary[Vector2i, bool]) -> void:
+	var local := to_local(world_point)
+	var point := Vector2(local.x, local.z) + metres * 0.5
+	var extent := Vector2.ONE * radius
+	var side := spacing * chunk_cells
+	var first := Vector2i(((point - extent) / side).floor())
+	var last := Vector2i(((point + extent) / side).floor())
+	for z in range(first.y, last.y + 1):
+		for x in range(first.x, last.x + 1):
+			var key := Vector2i(x, z)
+			if chunks.has(key):
+				keys[key] = true
+
+## Gather a bounded neighbourhood per actor instead of ranking the whole field.
+## The server resolves all snowball hits. Clients predict only their own throws.
 func _publish_background_shapes() -> void:
 	if pending_shapes.is_empty():
-		upload_pass.clear()
+		scoop_hints.clear()
 		return
-	if upload_pass.is_empty():
-		upload_pass.assign(pending_shapes.keys())
-		upload_pass.shuffle()
-	var positions: Array[Vector2] = []
-	for player in get_tree().get_nodes_in_group(&"Player"):
-		if player is Node3D:
-			var point := to_local(player.global_position)
-			positions.append(Vector2(point.x, point.z) + metres * 0.5)
-	var distances: Dictionary[Vector2i, float] = {}
-	for key in upload_pass:
-		var chunk := chunks[key]
-		var first := Vector2(chunk.origin) * spacing
-		var last := first + Vector2(chunk.size - Vector2i.ONE) * spacing
-		var closest := INF
-		for point in positions:
-			closest = minf(closest, point.distance_squared_to(point.clamp(first, last)))
-		distances[key] = closest
-	for i in UPLOADS_PER_TICK:
-		var best := -1
-		var closest := INF
-		for j in upload_pass.size():
-			var key := upload_pass[j]
-			if pending_shapes.has(key) and (best < 0 or distances[key] < closest):
-				best = j
-				closest = distances[key]
-		if best < 0:
-			upload_pass.clear()
+	upload_turn += 1
+	var server := multiplayer.has_multiplayer_peer() and multiplayer.is_server() and not multiplayer.multiplayer_peer is OfflineMultiplayerPeer
+	var nearby := scoop_hints
+	for actor in get_tree().get_nodes_in_group(&"snow_collision_focus"):
+		if not actor is Node3D or not actor.is_inside_tree():
+			continue
+		if not actor.is_multiplayer_authority() and not server:
+			continue
+		var point: Vector3 = actor.global_position
+		_mark_nearby(point, 0.75, nearby)
+		if actor is RigidBody3D:
+			_mark_nearby(point + actor.linear_velocity * 0.1, 0.75, nearby)
+		elif actor is CharacterBody3D:
+			_mark_nearby(point + actor.velocity * 0.1, 0.75, nearby)
+
+	# Dictionary insertion order makes the oldest outstanding key the next
+	# background upload. Coalescing an edit never moves it to the back.
+	var budget := 2 if server and nearby.size() > 1 else 1
+	for slot in budget:
+		if pending_shapes.is_empty():
 			break
-		var key := upload_pass[best]
-		upload_pass.remove_at(best)
-		_publish_shape(key)
+		var best := Vector2i(-1, -1)
+		var oldest := upload_turn + 1
+		if slot != 0 or upload_turn % BACKGROUND_INTERVAL != 0:
+			for key in nearby:
+				if pending_shapes.has(key):
+					var previous: int = last_upload.get(key, -1)
+					if previous < oldest:
+						best = key
+						oldest = previous
+		if best.x < 0:
+			# Spend at most one spare slot on distant terrain.
+			if slot > 0:
+				break
+			best = pending_shapes.find_key(true)
+		_publish_shape(best)
+		last_upload[best] = upload_turn
+	scoop_hints.clear()
 
 ## Build a metre snapshot only for legacy readers. Gameplay reads collision shapes.
 func _chunk_snapshot() -> PackedFloat32Array:
@@ -494,11 +507,12 @@ func _chunk_snapshot() -> PackedFloat32Array:
 	for key in chunks:
 		var chunk := chunks[key]
 		var published := shapes[key].map_data
+		var stride := shapes[key].map_width
 		var width := chunk.size.x
 		for z in chunk.size.y:
 			var row: int = (chunk.origin.y + z) * pitch + chunk.origin.x
 			for x in width:
-				result[row + x] = published[z * width + x] * spacing
+				result[row + x] = published[z * stride + x] * spacing
 	return result
 
 ## Ensure worker references cannot outlive this layout.
@@ -649,7 +663,7 @@ func CPU_collision_update() -> void:
 	_join()
 	for key in pending_shapes.keys():
 		_publish_shape(key)
-	upload_pass.clear()
+	scoop_hints.clear()
 	CPU_important_update = false
 
 ## Explicit weather requests bypass the cadence.

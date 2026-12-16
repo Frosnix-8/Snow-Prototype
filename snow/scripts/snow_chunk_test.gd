@@ -34,10 +34,28 @@ func _ready() -> void:
 	field.set_physics_process(true)
 	for tick in 30:
 		await get_tree().physics_frame
-		if field.queued_events.is_empty():
+		if field.queued_events.is_empty() and field.pending_shapes.is_empty():
 			break
 	field.set_physics_process(false)
 	assert(field.queued_events.is_empty() and field.snow_map_CPU[192 * 385 + 192] == 1.0)
+	# Scoop hints must not bypass the upload budget or starve distant snow.
+	field.TMP_CPU_heightmap_reset(0.5)
+	field.pending_blizzard_accumulation = 0.1
+	field._dispatch()
+	var count: int = field.pending_shapes.size()
+	var near_key := Vector2i(6, 6)
+	var far_key := Vector2i.ZERO
+	for turn in field.BACKGROUND_INTERVAL:
+		field.prioritize_scoop(Vector3(30, 0, 30))
+		if turn == 0:
+			assert(field.pending_shapes.size() == count)
+		field._publish_background_shapes()
+		if turn == 0:
+			assert(field.pending_shapes.size() == count - 1)
+			assert(not field.pending_shapes.has(near_key))
+			assert(field.pending_shapes.has(far_key))
+		field.pending_shapes[near_key] = true
+	assert(not field.pending_shapes.has(far_key))
 	var reference := PackedFloat32Array()
 	for threaded in [false, true]:
 		field.use_thread = threaded
@@ -50,14 +68,14 @@ func _ready() -> void:
 		field.on_accumulative_explosion(Vector3.ZERO, 24.0, 20.0)
 		field.CPU_collision_update()
 		var actual: float = field.snow_map_CPU[192 * 385 + 192]
-		assert(is_equal_approx(actual, 0.5 + 2.0 * 20.024 * field.get_physics_process_delta_time()))
+		assert(is_equal_approx(actual, minf(2.0, 0.5 + 2.0 * 20.024 * 2.55 * field.get_physics_process_delta_time())))
 		field.pending_blizzard_accumulation = 0.1
 		field.on_player_step(Vector3.ZERO)
 		field.on_player_move(Vector3(1, 0, 0))
 		field.CPU_important_update = true
 		field._physics_process(0.0)
 		assert(field.queued_events.is_empty())
-		assert(field.shapes[Vector2i(2, 2)].map_data[-1] == field.shapes[Vector2i(3, 3)].map_data[0])
+		assert(field.shapes[Vector2i(3, 3)].map_data[-1] == field.shapes[Vector2i(4, 4)].map_data[0])
 		if threaded:
 			assert(field.snow_map_CPU == reference)
 		else:
