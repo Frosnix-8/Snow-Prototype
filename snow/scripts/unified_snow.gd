@@ -1,11 +1,30 @@
+@tool
 extends Snow_Tile
 ## One axis-aligned snow body. Mesh LOD and collision partitions are independent.
 
-## Local X/Z dimensions in metres. Use multiples of the collision spacing.
-@export var metres := Vector2(96, 96)
+## Local X/Z dimensions in metres, snapped to whole collision cells.
+@export var metres := Vector2(96, 96):
+	set(value):
+		metres = value
+		if Engine.is_editor_hint() and is_node_ready():
+			metres = _grid_size()
+			_update_editor_mesh()
+			_print_editor_texture_resolution()
+## Height of the flat lightmap surface above the ground origin, used in the editor.
+@export_range(0.0, SNOW_MAX_HEIGHT, 0.01, "suffix:m") var lightmap_height := 1.0:
+	set(value):
+		lightmap_height = clampf(value, 0.0, SNOW_MAX_HEIGHT)
+		if Engine.is_editor_hint() and is_node_ready():
+			_update_editor_mesh()
+## Adds ambient fill to the gameplay snow when this field has a baked lightmap.
+@export_range(0.0, 1.0, 0.01) var baked_ambient_fill := 0.0
 ## Requested texels per square metre. 1600 gives 40 samples per metre on each axis.
 ## Zero retains the legacy pixels reservation.
-@export_range(0, 262144, 0.0001, "or_greater", "suffix:texels/m²") var texels_per_square_metre := 0.0
+@export_range(0, 1000, 0.0001, "or_greater", "suffix:texels/m²") var texels_per_square_metre := 0.0:
+	set(value):
+		texels_per_square_metre = value
+		if Engine.is_editor_hint() and is_node_ready():
+			_print_editor_texture_resolution()
 ## Compatibility alias for older saved scenes and scripts using linear density.
 var texels_per_metre: float:
 	get:
@@ -19,7 +38,11 @@ var texels_per_metre: float:
 ## Force the outer row of vertices and collision samples to the base plane.
 @export var snap_border := false
 ## Source shader parameters are copied once, including custom art settings.
-@export var source_material: ShaderMaterial = preload("../snow meshes/snow-shader-material.tres")
+@export var source_material: ShaderMaterial = preload("../snow meshes/snow-shader-material.tres"):
+	set(value):
+		source_material = value
+		if Engine.is_editor_hint() and is_node_ready():
+			_update_editor_material()
 ## Maximum quadtree splits. Zero gives a single rectangular snippet.
 @export_range(0, 7) var levels := 4
 ## Blend toward parent triangles with camera distance before the tree swaps meshes.
@@ -29,7 +52,11 @@ var texels_per_metre: float:
 ## Reserve render nodes per depth during loading. Zero grows the pool on demand.
 @export_range(0, 64) var prewarm_per_level := 36
 ## Uniform spacing of collision samples in metres.
-@export var spacing := 0.25
+@export var spacing := 0.25:
+	set(value):
+		spacing = value
+		if Engine.is_editor_hint() and is_node_ready():
+			metres = _grid_size()
 ## Maximum number of intervals along a collision chunk edge.
 @export_range(4, 512) var chunk_cells := 64
 
@@ -37,7 +64,7 @@ var texels_per_metre: float:
 var cells: Vector2i
 ## Atlas origin and span in normalized UV coordinates.
 var region: Rect2
-## Per-body copy shared by its leaf meshes.
+## Live source material shared by all leaves with the same appearance.
 var material: ShaderMaterial
 ## Pooled render nodes in allocation order.
 var patches: Array[MeshInstance3D] = []
@@ -62,9 +89,68 @@ var effective_density := 0.0
 ## Failed reservations never submit stamps to another body's pixels.
 var allocation_failed := false
 
-## Collect all descendants of the entering scene before binding any GPU regions.
+var editor_plane: PlaneMesh
+var lightmap_instance: RID
+var lightmap_rect: Rect2
+var lightmap_slice: int
+
+## Build the lightmap surface in geometry so the baker sees the selected height.
+func _update_editor_mesh() -> void:
+	var size := Vector2(maxf(metres.x, 0.001), maxf(metres.y, 0.001))
+	if editor_plane == null:
+		editor_plane = PlaneMesh.new()
+		editor_plane.add_uv2 = true
+		snow_mesh.mesh = editor_plane
+		snow_mesh.gi_mode = GeometryInstance3D.GI_MODE_STATIC
+		snow_mesh.set_instance_shader_parameter("patch_extent", Vector2.ONE)
+		_update_editor_material()
+	editor_plane.size = size
+	editor_plane.center_offset.y = lightmap_height
+	snow_mesh.custom_aabb = AABB(
+		Vector3(-size.x * 0.5, lightmap_height, -size.y * 0.5),
+		Vector3(size.x, 0, size.y)
+	)
+	snow_mesh.set_instance_shader_parameter("preview_compression", 1.0 - lightmap_height / SNOW_MAX_HEIGHT)
+	snow_mesh.set_instance_shader_parameter("detail_repeats", size / TILE_SIZE)
+
+func _update_editor_material() -> void:
+	editor_plane.material = source_material
+
+func _grid_size() -> Vector2:
+	if spacing <= 0 or metres.x <= 0 or metres.y <= 0:
+		return metres
+	return (metres / spacing).round().max(Vector2.ONE) * spacing
+
+## Wait for both exported properties before snapping saved scenes. All siblings
+## need their final dimensions before the first _ready plans the atlas.
 func _enter_tree() -> void:
-	add_to_group(LAYOUT_GROUP)
+	metres = _grid_size()
+	if not Engine.is_editor_hint():
+		add_to_group(LAYOUT_GROUP)
+
+## Preview the same atlas packing used at startup, without reserving any pixels.
+func _print_editor_texture_resolution() -> void:
+	if not is_inside_tree():
+		return
+	var scene := get_tree().edited_scene_root
+	var bodies: Array[Node] = [self]
+	var tile_name := String(name)
+	if scene != null and (scene == self or scene.is_ancestor_of(self)):
+		bodies = scene.find_children("*", "", true, false).filter(
+			func(body: Node) -> bool: return body.has_method("_print_editor_texture_resolution"))
+		if scene.has_method("_print_editor_texture_resolution"):
+			bodies.push_front(scene)
+		if scene != self:
+			tile_name = String(scene.get_path_to(self))
+	var side := 4096 if ProjectSettings.get_setting("snow/atlas_resolution", 2048) == 4096 else 2048
+	var layout := Layout.plan(bodies, side)
+	if not layout.has(self):
+		print("[SNOW] %s: tile texture 0 × 0 px (no region fits in the %d × %d atlas)." %
+			[tile_name, side, side])
+		return
+	var rect: Rect2i = layout[self]
+	print("[SNOW] %s: tile texture %d × %d px in the %d × %d atlas (editor preview)." %
+		[tile_name, rect.size.x, rect.size.y, side, side])
 
 ## Assign reservations together. Runtime additions use the unoccupied space.
 func _plan_layout(side: int) -> void:
@@ -86,6 +172,11 @@ func _plan_layout(side: int) -> void:
 
 ## Validate the reservation before allocating physics or render resources.
 func _ready() -> void:
+	if Engine.is_editor_hint():
+		set_physics_process(false)
+		_update_editor_mesh()
+		_print_editor_texture_resolution.call_deferred()
+		return
 	if pending_position.y > -9999:
 		global_position = pending_position
 	snow_mesh.hide()
@@ -106,21 +197,17 @@ func _ready() -> void:
 	cells = Vector2i((metres / spacing).round())
 	region = Rect2(Vector2(pixels.position) / side, Vector2(pixels.size) / side)
 	prepare_UV_local()
-	material = source_material.duplicate()
-	material.set_shader_parameter("snow_tex", SnowComputeManager.displayed_atlas_texture_wrapper)
-	material.set_shader_parameter("max_height", SNOW_MAX_HEIGHT)
-	material.set_shader_parameter("surface_bounds", Vector4(region.position.x, region.position.y, region.end.x, region.end.y))
-	material.set_shader_parameter("snap_border", snap_border)
-	material.set_shader_parameter("patch_segments", float(segments))
-	material.set_shader_parameter("morph_levels", float(levels) if geomorph else 0.0)
-	if geomorph and levels > 0:
-		material.set_shader_parameter("root_distance", sqrt(metres.length_squared() * 0.5))
-	material.set_shader_parameter("detail_repeats", metres / TILE_SIZE / region.size)
+	material = source_material
+	prepare_material_UV()
+	_find_baked_lightmap()
 	for level in levels + 1:
 		var plane := PlaneMesh.new()
 		plane.size = metres / (1 << level)
 		plane.subdivide_width = segments - 1
 		plane.subdivide_depth = segments - 1
+		if lightmap_instance.is_valid():
+			plane.uv2_padding = 0.0
+			plane.add_uv2 = true
 		planes.append(plane)
 		pools.append([])
 		for i in mini(prewarm_per_level, 1 << (2 * level)):
@@ -131,6 +218,32 @@ func _ready() -> void:
 	SnowSurfaceManager.register_tile(self)
 	set_physics_process(true)
 	_update_tree()
+
+## Find the saved assignment for the editor mesh in the enclosing bake scopes.
+func _find_baked_lightmap() -> void:
+	var scope: Node = self
+	while scope != null:
+		for child in scope.get_children():
+			var gi := child as LightmapGI
+			if gi == null or gi.light_data == null:
+				continue
+			# Godot serializes each user as path, atlas rectangle, slice and sub-instance.
+			var users: Array = gi.light_data.get("user_data")
+			var mesh_path := gi.get_path_to(snow_mesh)
+			for index in range(0, users.size(), 4):
+				if users[index] != mesh_path or users[index + 3] != -1:
+					continue
+				var baked_plane := PlaneMesh.new()
+				baked_plane.size = metres
+				baked_plane.add_uv2 = true
+				# PlaneMesh's first corner has UV (1, 1). Its UV2 includes bake padding.
+				var uv2: PackedVector2Array = baked_plane.get_mesh_arrays()[Mesh.ARRAY_TEX_UV2]
+				lightmap_instance = gi.get_instance()
+				lightmap_rect = Rect2(users[index + 1])
+				lightmap_rect.size *= uv2[0]
+				lightmap_slice = users[index + 2]
+				return
+		scope = scope.get_parent()
 
 ## Chunk overlap already handles all boundaries.
 func _on_all_tiles_ready() -> void:
@@ -165,14 +278,27 @@ var chunks: Dictionary[Vector2i, Batch.Chunk] = {}
 var batch: Batch
 ## WorkerThreadPool handle, or -1 when no group is running.
 var group_id := -1
+## Latest worker results waiting for their turn on the main thread.
+var pending_shapes: Dictionary[Vector2i, bool] = {}
+## Snapshot of the pending keys for this pass, so distant chunks get a turn.
+var upload_pass: Array[Vector2i] = []
+const UPLOADS_PER_TICK := 2
+
 ## Prefix of queued_events owned by the active batch until publication.
 var submitted := 0
+## Per-chunk prefix already published by a scoop, relative to queued_events.
+var local_prefix: Dictionary[Vector2i, int] = {}
+var scoop_chunks: Dictionary[Vector2i, bool] = {}
 
 ## A reset is a barrier. Discard old results before replacing all buffers.
 func TMP_CPU_heightmap_reset(value: float) -> void:
 	_join(false)
 	snow_map_CPU = PackedFloat32Array()
 	queued_events.clear()
+	local_prefix.clear()
+	scoop_chunks.clear()
+	pending_shapes.clear()
+	upload_pass.clear()
 	pending_blizzard_accumulation = 0.0
 	for key in chunks:
 		var chunk := chunks[key]
@@ -188,10 +314,12 @@ func _physics_process(delta: float) -> void:
 		_join()
 	if SnowSurfaceManager.blizzard_active and not no_collision:
 		pending_blizzard_accumulation += SnowSurfaceManager.blizzard_accumulation_rate * delta * SNOW_MAX_HEIGHT
+	_publish_scoop_chunks()
 	if CPU_important_update:
 		CPU_collision_update()
 	elif ticks % maxi(1, collision_update_ratio) == 0 and group_id < 0:
 		_dispatch()
+	_publish_background_shapes()
 	if ticks % 6 == 0:
 		_update_tree()
 
@@ -208,19 +336,31 @@ func _dispatch() -> void:
 		return
 	batch = Batch.new()
 	submitted = queued_events.size()
-	for event in queued_events:
-		if event.has(&"weather"):
-			var weather := Vector4(0, 0, 0, event.weather)
-			for chunk in chunks.values():
-				if chunk.refillable or not chunk.events.is_empty():
-					_append(chunk, weather)
-			continue
-		var bounds: Rect2i = event.bounds
-		var start := (bounds.position - Vector2i.ONE).max(Vector2i.ZERO) / chunk_cells
-		var end := bounds.end.min(cells - Vector2i.ONE) / chunk_cells
-		for z in range(start.y, end.y + 1):
-			for x in range(start.x, end.x + 1):
-				_append(chunks[Vector2i(x, z)], event.stamp)
+	var inputs: Dictionary[Vector2i, Array] = {}
+	for i in submitted:
+		var event := queued_events[i]
+		var bounds: Rect2i = event.get(&"bounds", Rect2i(Vector2i.ZERO, cells))
+		var first := _first_chunk(bounds)
+		var last := _last_chunk(bounds)
+		for z in range(first.y, last.y + 1):
+			for x in range(first.x, last.x + 1):
+				var key := Vector2i(x, z)
+				if i < local_prefix.get(key, 0):
+					continue
+				var source := chunks[key]
+				if event.has(&"weather") and not source.refillable and not inputs.has(key):
+					continue
+				if not inputs.has(key):
+					inputs[key] = []
+				inputs[key].append(_chunk_event(event))
+	for key in inputs:
+		var source := chunks[key]
+		var copy := Batch.Chunk.new(source.origin, source.size, source.interior, source.ceiling)
+		copy.data = source.data.duplicate()
+		copy.refillable = source.refillable
+		copy.uniform_height = source.uniform_height
+		copy.events.assign(inputs[key])
+		batch.work.append(copy)
 	var count := batch.work.size()
 	if use_thread and count > 1:
 		group_id = WorkerThreadPool.add_group_task(batch.run, count, mini(4, count), false, "Snow chunks")
@@ -229,11 +369,52 @@ func _dispatch() -> void:
 			batch.run(i)
 		_join()
 
-## Register each chunk once, even when several stamps overlap it.
-func _append(chunk: Batch.Chunk, event: Vector4) -> void:
-	if chunk.events.is_empty():
-		batch.work.append(chunk)
-	chunk.events.append(event)
+func _first_chunk(bounds: Rect2i) -> Vector2i:
+	return (bounds.position - Vector2i.ONE).max(Vector2i.ZERO) / chunk_cells
+
+func _last_chunk(bounds: Rect2i) -> Vector2i:
+	return bounds.end.min(cells - Vector2i.ONE) / chunk_cells
+
+func _chunk_event(event: Dictionary) -> Vector4:
+	if event.has(&"weather"):
+		return Vector4(0, 0, 0, event.weather)
+	return event.stamp
+
+## Include both copies of a shared edge when the ray samples a boundary cell.
+func request_scoop_collision_update(world_point: Vector3) -> void:
+	if (queued_events.is_empty() and pending_shapes.is_empty()) or cells.x <= 0 or cells.y <= 0:
+		return
+	var point := to_local(world_point)
+	var sample := (Vector2(point.x, point.z) / spacing + Vector2(cells) * 0.5).floor()
+	var cell := Vector2i(sample).clamp(Vector2i.ZERO, cells - Vector2i.ONE)
+	var bounds := Rect2i(cell, Vector2i.ONE)
+	var first := _first_chunk(bounds)
+	var last := _last_chunk(bounds)
+	for z in range(first.y, last.y + 1):
+		for x in range(first.x, last.x + 1):
+			scoop_chunks[Vector2i(x, z)] = true
+
+func _publish_scoop_chunks() -> void:
+	if scoop_chunks.is_empty():
+		return
+	_apply_weather()
+	for key in scoop_chunks:
+		var chunk := chunks[key]
+		chunk.changed = false
+		for i in range(local_prefix.get(key, 0), queued_events.size()):
+			var event := queued_events[i]
+			if event.has(&"weather"):
+				chunk.snow(event.weather)
+			else:
+				var bounds: Rect2i = event.bounds
+				var first := _first_chunk(bounds)
+				var last := _last_chunk(bounds)
+				if key.x >= first.x and key.y >= first.y and key.x <= last.x and key.y <= last.y:
+					chunk.stamp(event.stamp)
+		local_prefix[key] = queued_events.size()
+		if chunk.changed or pending_shapes.has(key):
+			_publish_shape(key)
+	scoop_chunks.clear()
 
 ## Join before accessing buffers. Only the main thread modifies physics resources.
 func _join(publish: bool = true) -> void:
@@ -245,12 +426,65 @@ func _join(publish: bool = true) -> void:
 	if publish:
 		snow_map_CPU = PackedFloat32Array()
 		for chunk in batch.work:
+			var key := chunk.origin / chunk_cells
+			if local_prefix.get(key, 0) >= submitted:
+				continue
+			chunks[key] = chunk
 			if chunk.changed:
-				shapes[chunk.origin / chunk_cells].map_data = chunk.data
+				pending_shapes[key] = true
+	for key in local_prefix.keys():
+		var remaining: int = local_prefix[key] - submitted
+		if remaining > 0:
+			local_prefix[key] = remaining
+		else:
+			local_prefix.erase(key)
 	queued_events = queued_events.slice(submitted)
 	submitted = 0
 	batch = null
 	collisions_changed = not queued_events.is_empty()
+
+func _publish_shape(key: Vector2i) -> void:
+	shapes[key].map_data = chunks[key].data
+	pending_shapes.erase(key)
+	snow_map_CPU = PackedFloat32Array()
+
+## Choose the closest pending chunks within each pass. New results coalesce
+## into the pending chunk, and repeated nearby updates cannot starve the rest.
+func _publish_background_shapes() -> void:
+	if pending_shapes.is_empty():
+		upload_pass.clear()
+		return
+	if upload_pass.is_empty():
+		upload_pass.assign(pending_shapes.keys())
+		upload_pass.shuffle()
+	var positions: Array[Vector2] = []
+	for player in get_tree().get_nodes_in_group(&"Player"):
+		if player is Node3D:
+			var point := to_local(player.global_position)
+			positions.append(Vector2(point.x, point.z) + metres * 0.5)
+	var distances: Dictionary[Vector2i, float] = {}
+	for key in upload_pass:
+		var chunk := chunks[key]
+		var first := Vector2(chunk.origin) * spacing
+		var last := first + Vector2(chunk.size - Vector2i.ONE) * spacing
+		var closest := INF
+		for point in positions:
+			closest = minf(closest, point.distance_squared_to(point.clamp(first, last)))
+		distances[key] = closest
+	for i in UPLOADS_PER_TICK:
+		var best := -1
+		var closest := INF
+		for j in upload_pass.size():
+			var key := upload_pass[j]
+			if pending_shapes.has(key) and (best < 0 or distances[key] < closest):
+				best = j
+				closest = distances[key]
+		if best < 0:
+			upload_pass.clear()
+			break
+		var key := upload_pass[best]
+		upload_pass.remove_at(best)
+		_publish_shape(key)
 
 ## Build a metre snapshot only for legacy readers. Gameplay reads collision shapes.
 func _chunk_snapshot() -> PackedFloat32Array:
@@ -269,6 +503,8 @@ func _chunk_snapshot() -> PackedFloat32Array:
 
 ## Ensure worker references cannot outlive this layout.
 func _exit_tree() -> void:
+	if Engine.is_editor_hint():
+		return
 	_join(false)
 	super._exit_tree()
 
@@ -288,18 +524,20 @@ func GPU_snow_compression_event(local_uv: Vector2, radius: float, depth: float =
 	SnowComputeManager.request_region_stamp(local_to_atlas_uv(local_uv), region.size * (0.5 * radius) / metres, depth, int(use_accumulate), pixels)
 	return OK
 
-## Use foot height to check contact, while keeping the stamp target independent of prior compression.
+## Footsteps follow foot height and keep their original compression limit.
 func on_player_step(world_position: Vector3, collision_height: float = -999.0, visualonly: bool = false) -> void:
-	_stamp_player_contact(world_position, collision_height, 0.7, 0.4, visualonly)
+	_stamp_player_contact(world_position, collision_height, 0.7, 0.4, visualonly, 0.0)
 
 func on_player_move(world_position: Vector3, collision_height: float = -999, visualonly: bool = false, disable_limit: bool = false) -> void:
-	_stamp_player_contact(world_position, collision_height, 1.7, 0.85 if disable_limit else 0.5, visualonly)
+	# The broad movement stamp targets half a metre above the player's feet.
+	_stamp_player_contact(world_position, collision_height, 1.7, 0.85 if disable_limit else 0.5, visualonly, 0.5)
 
-func _stamp_player_contact(world_position: Vector3, collision_height: float, diameter: float, depth: float, visualonly: bool) -> void:
-	if collision_height != -999.0 and _local_height_at(world_position, collision_height) > SNOW_MAX_HEIGHT:
-		return
+func _stamp_player_contact(world_position: Vector3, collision_height: float, diameter: float, max_depth: float, visualonly: bool, height_offset: float) -> void:
 	var mode := eventmodes.visual if visualonly else eventmodes.normal
-	on_compression_event(world_position, depth, diameter, mode)
+	if collision_height == -999.0:
+		on_compression_event(world_position, max_depth, diameter, mode, true)
+	else:
+		_stamp_to_height(world_position, collision_height + height_offset, diameter, mode, true, max_depth)
 
 func _local_height_at(world_position: Vector3, world_height: float) -> float:
 	return to_local(Vector3(world_position.x, world_height, world_position.z)).y
@@ -307,23 +545,30 @@ func _local_height_at(world_position: Vector3, world_height: float) -> float:
 ## Convert the requested surface height directly to compression.
 @rpc("any_peer", "call_local", "reliable")
 func on_compression_event_auto_depth(world_position: Vector3, collision_height: float, radius: float, mode: eventmodes = eventmodes.normal, disable_propagate: bool = false) -> void:
-	var depth := clampf(1.0 - _local_height_at(world_position, collision_height) / SNOW_MAX_HEIGHT, 0.0, 1.0)
-	on_compression_event(world_position, depth, radius, mode, disable_propagate)
+	_stamp_to_height(world_position, collision_height, radius, mode, disable_propagate)
+
+## Convert the event's lowest point to a target against the fixed snow base.
+func _stamp_to_height(world_position: Vector3, world_height: float, diameter: float, mode: eventmodes, disable_propagate: bool, max_depth: float = 1.0) -> void:
+	var height := _local_height_at(world_position, world_height)
+	var depth := clampf(1.0 - height / SNOW_MAX_HEIGHT, 0.0, max_depth)
+	if depth > 0.0:
+		on_compression_event(world_position, depth, diameter, mode, disable_propagate)
 
 ## Integrate the storm rate once for both representations.
 func on_accumulate_event(world_position: Vector3, radius: float, accumulation_intensity: float = 0.005, visualonly: bool = false, _is_large_event: bool = false) -> void:
-	var amount := maxf(0.0, accumulation_intensity * get_physics_process_delta_time())
+	# Match the original collision refill strength on both the visible and physical snow.
+	var amount := maxf(0.0, accumulation_intensity * get_physics_process_delta_time() * 2.55)
 	var uv := world_to_tile_uv(world_position)
 	GPU_snow_accumulation_event(uv, radius, amount)
 	if not visualonly:
 		CPU_queue_event_radial(uv, radius, amount, world_position, true, true)
 
-## Apply an explosion once to the hit surface.
+## Auto depth supplies a world-space bottom. A normalized blast depth also caps compression.
 func on_explosion(world_position: Vector3, radius: float, depth: float, autodepth: bool = false) -> void:
 	if autodepth:
 		on_compression_event_auto_depth(world_position, depth, radius)
-	else:
-		on_compression_event(world_position, depth, radius)
+	elif depth > 0.0:
+		_stamp_to_height(world_position, world_position.y - depth * SNOW_MAX_HEIGHT, radius, eventmodes.normal, true, minf(depth, 1.0))
 
 ## Evaluate the compute shader's radial profile directly at collision vertices.
 ## The inherited event API supplies normalized depth and diameter in metres.
@@ -402,6 +647,9 @@ func CPU_collision_update() -> void:
 	_join()
 	_dispatch()
 	_join()
+	for key in pending_shapes.keys():
+		_publish_shape(key)
+	upload_pass.clear()
 	CPU_important_update = false
 
 ## Explicit weather requests bypass the cadence.
@@ -515,6 +763,15 @@ func _make_patch(level: int) -> MeshInstance3D:
 	patch.mesh = planes[level]
 	patch.material_override = material
 	patch.gi_mode = snow_mesh.gi_mode
+	if lightmap_instance.is_valid():
+		patch.gi_mode = GeometryInstance3D.GI_MODE_STATIC
+	patch.set_instance_shader_parameter("surface_bounds", Vector4(region.position.x, region.position.y, region.end.x, region.end.y))
+	patch.set_instance_shader_parameter("snap_border", snap_border)
+	patch.set_instance_shader_parameter("patch_segments", float(segments))
+	patch.set_instance_shader_parameter("morph_levels", float(levels) if geomorph else 0.0)
+	patch.set_instance_shader_parameter("root_distance", sqrt(metres.length_squared() * 0.5))
+	patch.set_instance_shader_parameter("detail_repeats", metres / TILE_SIZE / region.size)
+	patch.set_instance_shader_parameter("baked_ambient_fill", baked_ambient_fill if lightmap_instance.is_valid() else 0.0)
 	patch.set_instance_shader_parameter("leaf_size", metres / (1 << level))
 	patch.set_instance_shader_parameter("patch_extent", region.size / (1 << level))
 	patch.set_instance_shader_parameter("lod_level", levels - level)
@@ -532,6 +789,15 @@ func _acquire_patch(rect: Rect2, level: int) -> MeshInstance3D:
 	var corner := center - size * 0.5
 	patch.custom_aabb = AABB(Vector3(corner.x, 0, corner.y), Vector3(size.x, SNOW_MAX_HEIGHT, size.y))
 	patch.set_instance_shader_parameter("UV_local_coordinates", local_to_atlas_uv(rect.position))
+	if lightmap_instance.is_valid():
+		# A reused leaf must sample its new footprint in the same field-wide bake.
+		var patch_lightmap := Rect2(
+			lightmap_rect.position + rect.position * lightmap_rect.size,
+			rect.size * lightmap_rect.size
+		)
+		RenderingServer.instance_geometry_set_lightmap(
+			patch.get_instance(), lightmap_instance, patch_lightmap, lightmap_slice
+		)
 	return patch
 
 ## Deprecated viewport-era visual stamp. The atlas manager schedules the draw.

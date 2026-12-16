@@ -5,6 +5,9 @@ uniform sampler2D snow_tex : filter_linear_mipmap_anisotropic, repeat_disable;
 uniform sampler2D snow_curve_intensity;
 //height of the snow when at max height.
 uniform float max_height : hint_range(0.0, 2.0, 0.1) = 2.0;
+// Editor lightmap geometry already includes its height and has no gameplay atlas.
+instance uniform float preview_compression = -1.0;
+instance uniform float baked_ambient_fill : hint_range(0.0, 1.0) = 0.0;
 // Leaf center in body-local X/Z metres. Legacy meshes keep their own transforms.
 instance uniform vec2 patch_center = vec2(0.0);
 // Leaf footprint in local metres for matching coarse edge distances.
@@ -12,19 +15,19 @@ instance uniform vec2 leaf_size = vec2(0.0);
 // Atlas UV origin and extent of this mesh. Zero extent selects legacy tile_scale.
 instance uniform vec2 patch_extent = vec2(0.0);
 // Complete surface bounds (min UV, max UV), shared by every quadtree leaf.
-uniform vec4 surface_bounds = vec4(0.0, 0.0, 1.0, 1.0);
+instance uniform vec4 surface_bounds = vec4(0.0, 0.0, 1.0, 1.0);
 // Pin only the exterior vertex ring to compression 1, never internal LOD edges.
-uniform bool snap_border = false;
+instance uniform bool snap_border = false;
 // Fine intervals per neighbouring segment on the left, right, top and bottom.
 instance uniform vec4 edge_strides = vec4(1.0);
 // Number of intervals along a leaf edge, used to locate matching coarse vertices.
-uniform float patch_segments = 64.0;
+instance uniform float patch_segments = 64.0;
 // Zero disables morphing on snippets, legacy surfaces and opted-out fields.
-uniform float morph_levels = 0.0;
+instance uniform float morph_levels = 0.0;
 // Camera distance in metres at which the root can replace all its children.
-uniform float root_distance = 1.0;
+instance uniform float root_distance = 1.0;
 // Detail repeats per atlas UV unit, zero selects the original tile mapping.
-uniform vec2 detail_repeats = vec2(0.0);
+instance uniform vec2 detail_repeats = vec2(0.0);
 instance uniform vec2 UV_local_coordinates = vec2(0.0,0.0);
 instance uniform int lod_level : hint_range(0, 6, 1) = 0;
 // = 128 / 2048
@@ -51,17 +54,22 @@ uniform vec3 ice_glow_color : source_color = vec3(0.4, 0.75, 1.0);
 uniform float minimum_glow_strength : hint_range(0.0, 1.0, 0.001) = 0.2;
 uniform float ice_glow_strength : hint_range(0.0, 3.0, 0.001) = 1.0;
 uniform float glow_contrast : hint_range(1.0, 8.0, 0.1) = 4.0;
-uniform float ice_glow_sensitivity : hint_range(0.0, 10.0, 0.1) = 2.0;
+uniform float emission_reduction_intensity : hint_range(0.0, 1.0, 0.01) = 0.2;
+uniform float emission_reduction_sharpness : hint_range(0.1, 12.0, 0.1) = 3.0;
 uniform float glow_min_depth : hint_range(0.0, 0.3, 0.01) = 0.05;
 uniform float glow_average_mip : hint_range(0.0, 6.0, 1.0) = 4.0;
+group_uniforms debug;
+uniform bool light_driven_ice_glow = false;
+group_uniforms;
 
-varying vec3 world_position;
-varying mat3 modelview_normal_matrix;
-varying float strongest_attenuation;
+varying flat vec3 displacement_up;
 
 
 // Limit the filter footprint to the reserved rectangle at each sampled mip.
 float snow_depth(vec2 uv, float mip) {
+	if (preview_compression >= 0.0) {
+		return preview_compression;
+	}
 	if (patch_extent.x == 0.0) {
 		return textureLod(snow_tex, uv, mip).r;
 	}
@@ -85,130 +93,36 @@ float sample_snow_height(vec2 uv) {
 	return (1.0 - clamp(snow_depth(uv, 0.0), 0.0, 1.0)) * max_height;
 }
 
-float blur_1d(vec2 uv, vec2 direction, float texel_size) {
-	float weights[9] = float[](1.0, 8.0, 28.0, 56.0, 70.0, 56.0, 28.0, 8.0, 1.0);
-	float total_weight = 256.0; // sum of the weights above (2^8 binomial row)
-	
-	float h = 0.0;
-	for (int i = -4; i <= 4; i++) {
-		vec2 offset = direction * texel_size * normal_blur_radius * float(i);
-		h += sample_snow_height(uv + offset) * weights[i + 4];
-	}
-	return h / total_weight;
-}
-
+// Smooth heightmap normals are an optional alternative for low-resolution leaves.
 float sample_snow_height_smooth(vec2 uv, float texel_size) {
-	float h = 0.0;
+	float height = 0.0;
 	float total_weight = 0.0;
-	
-	// weight table for a 5x5 gaussian-ish kernel (rows/cols -2..2)
-	float weights[5] = float[](1.0, 4.0, 6.0, 4.0, 1.0);
-	
-	for (int y = -2; y <= 2; y++) {
-		for (int x = -2; x <= 2; x++) {
-			float w = weights[x + 2] * weights[y + 2];
-			vec2 offset = vec2(float(x), float(y)) * texel_size * normal_blur_radius;
-			h += sample_snow_height(uv + offset) * w;
-			total_weight += w;
-		}
-	}
-	
-	return h / total_weight;
-}
-// Derives a normal (and tangent) from the heightmap's local slope at uv,
-// by sampling two neighboring texels and cross-producting the resulting
-// tangent directions. Call this after displacing VERTEX, so the normal
-// actually matches the deformed surface instead of the flat original.
-void _update_snow_normal(vec2 uv, float texel_size, out vec3 out_normal, out vec3 out_tangent) {
-	float center_height = sample_snow_height_smooth(uv, texel_size);
-	float height_x = sample_snow_height_smooth(uv + vec2(texel_size, 0.0), texel_size);
-	float height_y = sample_snow_height_smooth(uv + vec2(0.0, texel_size), texel_size);
-	
-	vec3 tangent_x = vec3(1.0, (height_x - center_height) / texel_size, 0.0);
-	vec3 tangent_y = vec3(0.0, (height_y - center_height) / texel_size, 1.0);
-	
-	out_normal = normalize(cross(tangent_y, tangent_x));
-	out_tangent = normalize(tangent_x);
-}
-void update_snow_normal(
-	vec2 uv,
-	float texel_size,
-	out vec3 out_normal,
-	out vec3 out_tangent,
-	out vec3 out_binormal
-) {
-	float lod_scale = float(1 << lod_level);
-
-	float sample_step = texel_size * lod_scale;
-	float blur_step = sample_step * 0.5;
-
-	float height_x_minus = 0.0;
-	float height_x_plus = 0.0;
-	float height_y_minus = 0.0;
-	float height_y_plus = 0.0;
-
-	float weight_sum = 0.0;
-
-	vec3 detail_normal_sum = vec3(0.0);
-
+	float radius = max(normal_blur_radius, 0.001);
 	for (int y = -blur_quality; y <= blur_quality; y++) {
 		for (int x = -blur_quality; x <= blur_quality; x++) {
-
-			vec2 offset =
-				vec2(float(x), float(y)) * blur_step;
-
-			float sigma = max(normal_blur_radius, 0.001);
-
-			float w = exp(
-				-float(x * x + y * y) /
-				(2.0 * sigma * sigma)
-			);
-
-			// Your existing snow height samples...
-
-			vec2 detail_uv = (uv / tile_scale) * detail_scale;
-			vec2 detail_offset = (offset / tile_scale) * detail_scale;
-
-			vec3 detail_normal = texture(
-				detail_normal_tex,
-				detail_uv + detail_offset
-			).rgb * 2.0 - 1.0;
-
-			detail_normal_sum += detail_normal * w;
-
-			weight_sum += w;
+			vec2 offset = vec2(float(x), float(y));
+			float weight = exp(-dot(offset, offset) / (2.0 * radius * radius));
+			height += sample_snow_height(uv + offset * texel_size) * weight;
+			total_weight += weight;
 		}
 	}
-
-	vec3 detail_normal = normalize(
-		detail_normal_sum / max(weight_sum, 0.0001)
-	);
-
-	height_x_minus /= weight_sum;
-	height_x_plus  /= weight_sum;
-	height_y_minus /= weight_sum;
-	height_y_plus  /= weight_sum;
-
-	float gx =
-		(height_x_plus - height_x_minus) /
-		(2.0 * sample_step);
-
-	float gy =
-		(height_y_plus - height_y_minus) /
-		(2.0 * sample_step);
-
-	vec3 tangent_x = normalize(vec3(1.0, gx, 0.0));
-	vec3 tangent_y = normalize(vec3(0.0, gy, 1.0));
-
-	vec3 normal = normalize(
-		cross(tangent_y, tangent_x)
-	);
-
-	out_normal = normal;
-	out_tangent = tangent_x;
-	out_binormal = tangent_y;
+	return height / total_weight;
 }
+
+vec2 snow_height_gradient(vec2 uv, float texel_size, vec2 metres_per_uv) {
+	vec2 step_x = vec2(texel_size, 0.0);
+	vec2 step_y = vec2(0.0, texel_size);
+	float rise_x = sample_snow_height_smooth(uv + step_x, texel_size) -
+		sample_snow_height_smooth(uv - step_x, texel_size);
+	float rise_y = sample_snow_height_smooth(uv + step_y, texel_size) -
+		sample_snow_height_smooth(uv - step_y, texel_size);
+	return vec2(rise_x, rise_y) / (2.0 * texel_size * metres_per_uv);
+}
+
 float sample_average_snow_height(vec2 uv, float mip) {
+	if (preview_compression >= 0.0) {
+		return sample_snow_height(uv);
+	}
 	float texel = 1.0 / float(textureSize(snow_tex, 0).x);
 	float h = 0.0;
 
@@ -285,6 +199,7 @@ void vertex() {
 	VERTEX.xz += patch_center;
 	vec2 UV_local = (UV * (patch_extent.x > 0.0 ? patch_extent : vec2(tile_scale))) + UV_local_coordinates;
 	vec3 local_up = normalize((inverse(MODEL_MATRIX) * vec4(0.0, 1.0, 0.0, 0.0)).xyz);
+	displacement_up = local_up;
 	
 	vec3 offset_m = VERTEX - (inverse(MODEL_MATRIX) * MAIN_CAM_INV_VIEW_MATRIX[3]).xyz;
 	float final_height;
@@ -307,75 +222,58 @@ void vertex() {
 	} else {
 		final_height = morph_height(UV_local, offset_m, float(lod_level));
 	}
-	VERTEX = VERTEX + local_up * final_height;
-	
-	if (use_vertex_normals && update_normal_on_vertex_displace) {
-		float texel_size = 1.0 / float(textureSize(snow_tex, 0).x); // one atlas texel, in local UV units
-		vec3 new_normal;
-		vec3 new_tangent;
-		_update_snow_normal(UV_local, texel_size, new_normal, new_tangent);
-		
-		NORMAL = new_normal;
-		TANGENT = new_tangent;
-		BINORMAL = normalize(cross(NORMAL, TANGENT));
+	if (preview_compression < 0.0) {
+		VERTEX = VERTEX + local_up * final_height;
 	}
-	modelview_normal_matrix = MODELVIEW_NORMAL_MATRIX;
-	world_position = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	
+	if (preview_compression < 0.0 && use_vertex_normals && update_normal_on_vertex_displace) {
+		float texel_size = 1.0 / float(textureSize(snow_tex, 0).x);
+		vec2 metres_per_uv = patch_extent.x > 0.0 ? leaf_size / patch_extent : vec2(6.0 / tile_scale);
+		vec2 slope = snow_height_gradient(UV_local, texel_size, metres_per_uv);
+		vec3 slope_x = vec3(1.0, 0.0, 0.0) + local_up * slope.x;
+		vec3 slope_z = vec3(0.0, 0.0, 1.0) + local_up * slope.y;
+		float handedness = sign(dot(cross(NORMAL, TANGENT), BINORMAL));
+		NORMAL = normalize(cross(slope_z, slope_x));
+		TANGENT = normalize(slope_x * sign(TANGENT.x));
+		BINORMAL = normalize(cross(NORMAL, TANGENT)) * handedness;
+	}
 }
 
-
 void fragment() {
-	mat3 tbn = mat3(TANGENT, BINORMAL, NORMAL);
+	vec2 UV_local = UV * (patch_extent.x > 0.0 ? patch_extent : vec2(tile_scale)) + UV_local_coordinates;
+	vec3 base_normal = normalize(NORMAL);
+	vec3 tangent = normalize(TANGENT);
+	float handedness = dot(cross(base_normal, tangent), BINORMAL) < 0.0 ? -1.0 : 1.0;
 
-	vec2 UV_local = (UV * (patch_extent.x > 0.0 ? patch_extent : vec2(tile_scale))) + UV_local_coordinates;
-	float local_height = sample_snow_height(UV_local);
-
-
-	vec2 detail_uv = (patch_extent.x > 0.0 ? (UV_local - surface_bounds.xy) * detail_repeats : UV) * detail_scale;
-
-	vec3 detail_normal =
-	texture(detail_normal_tex, detail_uv).rgb * 2.0 - 1.0;
-
-	vec3 detail_albedo =
-	texture(detail_albedo_tex, detail_uv).rgb;
-
-	
-	
-	NORMAL_MAP = detail_normal;
-	NORMAL_MAP_DEPTH = detail_normal_strength;
-	NORMAL_MAP = detail_normal;
-	
-	if (!use_vertex_normals && update_normal_on_vertex_displace){
-		float texel_size = 1.0 / float(textureSize(snow_tex, 0).x);
-
-		vec3 snow_normal;
-		vec3 snow_tangent;
-		vec3 snow_binormal;
-
-		update_snow_normal(
-			UV_local,
-			texel_size,
-			snow_normal,
-			snow_tangent,
-			snow_binormal
-		);
-		
-	
-	
-		NORMAL = normalize(
-			modelview_normal_matrix * snow_normal
-		);
-
-		TANGENT = normalize(
-			modelview_normal_matrix * snow_tangent
-		);
-
-		BINORMAL = normalize(
-			modelview_normal_matrix * snow_binormal
-		);
+	if (preview_compression < 0.0 && !use_vertex_normals && update_normal_on_vertex_displace) {
+		// A fixed texel footprint keeps the normal continuous across triangles and LODs.
+		float delta = 1.5 / float(textureSize(snow_tex, 0).x);
+		vec2 metres_per_uv = patch_extent.x > 0.0 ? leaf_size / patch_extent : vec2(6.0 / tile_scale);
+		vec2 dx = vec2(delta, 0.0);
+		vec2 dz = vec2(0.0, delta);
+		vec2 slope = vec2(
+			sample_snow_height(UV_local + dx) - sample_snow_height(UV_local - dx),
+			sample_snow_height(UV_local + dz) - sample_snow_height(UV_local - dz)
+		) / (2.0 * delta * metres_per_uv);
+		vec3 slope_x = vec3(1.0, 0.0, 0.0) + displacement_up * slope.x;
+		vec3 slope_z = vec3(0.0, 0.0, 1.0) + displacement_up * slope.y;
+		base_normal = normalize(mat3(VIEW_MATRIX) * MODEL_NORMAL_MATRIX * cross(slope_z, slope_x));
 	}
+	tangent = normalize(tangent - base_normal * dot(tangent, base_normal));
+	vec3 binormal = normalize(cross(base_normal, tangent)) * handedness;
 
-	float depth = patch_extent.x > 0.0 ? snow_depth(UV_local, 0.0) : texture(snow_tex, UV_local).r;
+	float compression = snow_depth(UV_local, 0.0);
+	float local_height = (1.0 - clamp(compression, 0.0, 1.0)) * max_height;
+	vec2 detail_uv = (patch_extent.x > 0.0 ? (UV_local - surface_bounds.xy) * detail_repeats : UV) * detail_scale;
+	// Reconstruct blue for two-channel compressed normal maps.
+	vec2 detail_xy = texture(detail_normal_tex, detail_uv).rg * 2.0 - 1.0;
+	float detail_z = sqrt(max(1.0 - dot(detail_xy, detail_xy), 0.0));
+	vec3 detail_albedo = texture(detail_albedo_tex, detail_uv).rgb;
+	vec2 detail_slope = detail_xy * detail_normal_strength;
+	float normal_z = mix(1.0, detail_z, min(detail_normal_strength, 1.0));
+	NORMAL = normalize(mat3(tangent, binormal, base_normal) * vec3(detail_slope, normal_z));
+
+	float depth = patch_extent.x > 0.0 || preview_compression >= 0.0 ? compression : texture(snow_tex, UV_local).r;
 	float detail_reductor_factor;
 	float depth_factor = pow(1.0 - depth, ice_tint_power);
 	vec3 ice_color = mix(ice_shallow_color, ice_deep_color, depth_factor);
@@ -387,11 +285,9 @@ void fragment() {
 	ALBEDO = mix(ALBEDO, vec3(1.0), rim_fresnel * 0.5);
 	
 	if (detail_downward_darkening > 0.0) {
-		vec3 local_normal = normalize(tbn * NORMAL_MAP);
 		vec3 view_down = normalize((VIEW_MATRIX * vec4(0.0, -1.0, 0.0, 0.0)).xyz);
-		float facing_down = clamp(dot(local_normal, view_down), 0.0, 1.0);
-		facing_down = pow(facing_down, detail_downward_darkening);
-		ALBEDO *= facing_down;
+		float facing_down = max(dot(NORMAL, view_down), 0.0);
+		ALBEDO *= pow(1.0 - facing_down, detail_downward_darkening);
 	}
 
 	;
@@ -407,14 +303,17 @@ void fragment() {
 	float depth_cutoff = smoothstep(0.0, glow_min_depth, local_height / max_height);
 	glow_factor *= depth_cutoff;
 
-	//float glow_fresnel = pow(
-		//1.0 - clamp(dot(NORMAL, VIEW), 0.0, 1.0),
-		//ice_glow_sensitivity
-	//);
-	float glow_fresnel = 1.0; //glow has been simplified since I never use it the way fresnels are supposed to.
-	
-
-	EMISSION = ice_glow_color * glow_fresnel * ice_glow_strength * glow_factor;
+	vec3 ice_glow = ice_glow_color * ice_glow_strength * glow_factor;
+	vec3 ambient_fill = ALBEDO * baked_ambient_fill;
+	if (light_driven_ice_glow) {
+		// Route half the glow tint through the built-in lighting and lightmap response.
+		ice_glow *= 0.5;
+		ALBEDO += ice_glow;
+	}
+	// Use the snow slope before fine normal detail to keep the fade smooth.
+	float facing = clamp(dot(base_normal, VIEW), 0.0, 1.0);
+	float reduction = emission_reduction_intensity * pow(facing, emission_reduction_sharpness);
+	EMISSION = (ice_glow + ambient_fill) * (1.0 - reduction);
 	}
 	
 //void light() {

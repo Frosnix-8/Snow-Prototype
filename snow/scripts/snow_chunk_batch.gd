@@ -16,6 +16,8 @@ class Chunk:
 	## True when weather may change the chunk or an upload is required, respectively.
 	var refillable := false
 	var changed := false
+	## All samples share one height until a stamp changes one of them.
+	var uniform_height := false
 
 	## Define the writable portion using global sample coordinates.
 	func _init(first: Vector2i, dimensions: Vector2i, bounds: Rect2i, maximum: float) -> void:
@@ -34,11 +36,18 @@ class Chunk:
 					if not interior.has_point(origin + Vector2i(x, z)):
 						data[z * size.x + x] = 0.0
 		refillable = compression > 0.0
+		uniform_height = interior.size == size
 		events.clear()
 
 	## Integrate snowfall and retire this chunk when its last depression fills.
 	func snow(amount: float) -> void:
 		if not refillable:
+			return
+		if uniform_height:
+			var height := minf(ceiling, data[0] + amount)
+			data.fill(height)
+			refillable = height < ceiling
+			changed = true
 			return
 		refillable = false
 		for z in range(interior.position.y, interior.end.y):
@@ -49,6 +58,7 @@ class Chunk:
 				if height < ceiling:
 					refillable = true
 		changed = true
+		uniform_height = not refillable and interior.size == size
 
 	## XY is the global sample center, Z the reach, W the signed normalized depth.
 	## Negative depth refills. Both copies of an edge use identical global coordinates.
@@ -75,6 +85,7 @@ class Chunk:
 					data[i] = height
 					changed = true
 					refillable = true
+					uniform_height = false
 
 ## Each index is scheduled exactly once and owns its chunk until the group joins.
 var work: Array[Chunk] = []

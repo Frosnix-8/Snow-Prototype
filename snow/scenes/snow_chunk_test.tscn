@@ -1,6 +1,6 @@
-[gd_scene format=3]
+[gd_scene format=3 uid="uid://cq18oh5b8gsei"]
 
-[ext_resource type="Script" path="res://addons/dynamic-interactible-snow/snow/scripts/snow_chunk_test.gd" id="1_test"]
+[ext_resource type="Script" uid="uid://bdduoqxriv0ec" path="res://addons/dynamic-interactible-snow/snow/scripts/snow_chunk_test.gd" id="1_test"]
 
-[node name="SnowChunkTest" type="Node3D"]
+[node name="SnowChunkTest" type="Node3D" unique_id=1193835362]
 script = ExtResource("1_test")

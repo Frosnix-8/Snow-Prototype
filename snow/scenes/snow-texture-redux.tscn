@@ -4,7 +4,7 @@
 [ext_resource type="Material" uid="uid://bcevsp0b8lo6k" path="res://addons/dynamic-interactible-snow/snow/snow meshes/snow-shader-material.tres" id="2_v8h12"]
 
 [sub_resource type="PlaneMesh" id="PlaneMesh_ii28r"]
-lightmap_size_hint = Vector2i(16, 16)
+lightmap_size_hint = Vector2i(32, 32)
 material = ExtResource("2_v8h12")
 add_uv2 = true
 size = Vector2(6, 6)
