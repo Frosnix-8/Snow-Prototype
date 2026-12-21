@@ -280,8 +280,15 @@ void vertex() {
 		float sx = grid.y == 0.0 ? edge_strides.z : (grid.y == patch_segments.y ? edge_strides.w : 1.0);
 		float sy = grid.x == 0.0 ? edge_strides.x : (grid.x == patch_segments.x ? edge_strides.y : 1.0);
 		vec2 stride = vec2(sx, sy);
-		grid = floor(grid / stride) * stride;
-		UV = grid / patch_segments;
+		if (edge_strides.x < 0.0) {
+			// Negative values encode the common boundary interval count.
+			// Round to the same lattice even for different interior grid sizes.
+			vec2 counts = max(-stride, vec2(1.0));
+			vec2 snapped = round((grid / patch_segments) * counts) / counts;
+			UV = mix(grid / patch_segments, snapped, lessThan(stride, vec2(0.0)));
+		} else {
+			UV = floor(grid / stride) * stride / patch_segments;
+		}
 		UV2 = UV;
 		VERTEX.xz = (UV - vec2(0.5)) * leaf_size;
 		if (morph_levels > 0.0) {

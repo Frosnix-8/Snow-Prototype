@@ -52,6 +52,18 @@ var texels_per_metre: float:
 @export var geomorph := true
 ## Use projected LOD, smooth vertex normals, and coarse shadows without a launch override.
 @export var optimized_rendering := false
+## Target mesh vertices per internal render pixel. Zero uses the grazing profile.
+## Change in the Remote Inspector while the game is running to compare densities.
+@export_range(0.0, 1.0, 0.01) var adaptive_vertices_per_pixel := 0.0
+var adaptive_meshes: Dictionary[Vector3i, PlaneMesh] = {}
+var adaptive_camera_transform := Transform3D()
+var adaptive_projection := Projection()
+var adaptive_target := -1.0
+var adaptive_scale := -1.0
+var adaptive_viewport_size := Vector2.ZERO
+var adaptive_frustum: Array[Plane] = []
+var adaptive_frustum_inside := Vector3.ZERO
+
 ## Intervals per leaf, shared by every depth so parent grids align exactly.
 var segments := Vector2i.ZERO
 const INTERVALS_PER_TILE := [32, 64, 128]
@@ -922,7 +934,8 @@ func _refresh_segments() -> void:
 		plane.subdivide_width = segments.x - 1
 		plane.subdivide_depth = segments.y - 1
 	for patch in patches:
-		patch.set_instance_shader_parameter("patch_segments", Vector2(segments))
+		if adaptive_target <= 0.0:
+			patch.set_instance_shader_parameter("patch_segments", Vector2(segments))
 
 ## Small fields run out of quadtree depths sooner. Once the whole field
 ## is a single patch, continue the same distance ladder on its plane.
@@ -950,6 +963,35 @@ func LOD_mesh_update() -> void:
 ## Keep unchanged nodes and only submit changed seams when the partition changes.
 func _update_tree() -> void:
 	var camera := get_viewport().get_camera_3d()
+	var adaptive_requested := optimized_rendering and OS.get_environment("SNOWBALLING_SNOW_PROTOTYPE").is_empty()
+	var adaptive := adaptive_requested and adaptive_vertices_per_pixel > 0.0 and camera != null
+	var density_changed := adaptive_target != (adaptive_vertices_per_pixel if adaptive else 0.0)
+	var adaptive_changed := false
+	if adaptive:
+		var pose := camera.global_transform
+		var projection := camera.get_camera_projection()
+		var scale_px := get_viewport().scaling_3d_scale
+		var viewport_size := get_viewport().get_visible_rect().size * scale_px
+		adaptive_changed = (density_changed or adaptive_projection != projection or adaptive_viewport_size != viewport_size
+			or adaptive_camera_transform.origin.distance_squared_to(pose.origin) > 0.0144
+			or adaptive_camera_transform.basis.z.dot(pose.basis.z) < 0.99985
+			or adaptive_camera_transform.basis.y.dot(pose.basis.y) < 0.99985)
+		if adaptive_changed:
+			adaptive_camera_transform = pose
+			adaptive_projection = projection
+			adaptive_scale = scale_px
+			adaptive_viewport_size = viewport_size
+			adaptive_frustum = camera.get_frustum()
+			adaptive_frustum_inside = pose.origin - pose.basis.z * (camera.near + camera.far) * 0.5
+	adaptive_target = adaptive_vertices_per_pixel if adaptive else 0.0
+	if density_changed and not adaptive:
+		for rect in leaves:
+			var patch := active[rect]
+			var level := partition[rect]
+			patch.mesh = planes[level]
+			var grid := Vector2(segments) if level > 0 else Vector2(_target_segments(root_lod))
+			patch.set_instance_shader_parameter("patch_segments", grid)
+			patch.set_instance_shader_parameter("edge_strides", seams[rect])
 	if grazing_density_curve:
 		var down := 1.0
 		if camera and camera.projection == Camera3D.PROJECTION_PERSPECTIVE:
@@ -964,7 +1006,8 @@ func _update_tree() -> void:
 	var shadows_changed := shadow_setting != SHADOW_quality or previous_lod != root_lod
 	var view := -camera.global_basis.z if camera else Vector3.ZERO
 	var turned := prototype_error_px > 0.0 and prototype_view.dot(view) < 0.9976
-	if not shadows_changed and not turned and (tree_depth == 0 or focus.distance_squared_to(target) < 1.0):
+	if (not shadows_changed and not turned and not density_changed and not adaptive_changed
+			and (tree_depth == 0 or focus.distance_squared_to(target) < 1.0)):
 		return
 	focus = target
 	prototype_camera = camera
@@ -975,13 +1018,15 @@ func _update_tree() -> void:
 	_visit(Rect2(Vector2.ZERO, Vector2.ONE), 0)
 	prototype_splits.assign(prototype_next_splits)
 	if not shadows_changed and prototype_shadow_range <= 0.0 and leaves == partition.keys():
+		if adaptive_changed:
+			_update_adaptive_grids(camera)
 		return
 	for rect in leaves:
 		if partition.has(rect):
 			continue
 		var node := active[rect]
 		node.hide()
-		pools[planes.find(node.mesh)].append(node)
+		pools[int(round(log(1.0 / rect.size.x) / log(2.0)))].append(node)
 		active.erase(rect)
 		seams.erase(rect)
 	leaves.assign(partition.keys())
@@ -1015,6 +1060,148 @@ func _update_tree() -> void:
 			_sync_patch_shadows(patch, rect, level, strides, shadows_changed or seams_changed)
 		if added:
 			patch.show()
+	if adaptive:
+		_update_adaptive_grids(camera)
+
+## Adapt the visible grid to internal render pixels. Shadows keep their own grid.
+## The frustum-clipped reference plane estimates coverage before scene occlusion.
+func _update_adaptive_grids(camera: Camera3D) -> void:
+	var counts: Dictionary[Rect2, Vector2i] = {}
+	for rect in leaves:
+		var level := partition[rect]
+		var mesh := active[rect].mesh as PlaneMesh
+		var old := Vector2i.ZERO
+		if mesh != planes[level]:
+			old = Vector2i(mesh.subdivide_width + 1, mesh.subdivide_depth + 1)
+		counts[rect] = _adaptive_grid_counts(camera, rect, level, old)
+	var edge_counts: Dictionary[Rect2, Vector4] = {}
+	var edge_offsets := [Vector2.LEFT, Vector2.RIGHT, Vector2.UP, Vector2.DOWN]
+	# Traversal order can place a fine leaf before its coarse neighbour.
+	# Compute the common lattice on the coarser leaf first.
+	for level in tree_depth + 1:
+		for rect in leaves:
+			if partition[rect] != level:
+				continue
+			var grid := counts[rect]
+			var edges := Vector4(grid.y, grid.y, grid.x, grid.x)
+			for edge in 4:
+				var across: Vector2 = edge_offsets[edge]
+				var along := Vector2.DOWN if edge < 2 else Vector2.RIGHT
+				var boundary := rect.get_center() + across * (rect.size.x * 0.5 + 0.0001)
+				var neighbour := _adaptive_leaf_at(boundary)
+				if not neighbour.has_area():
+					continue
+				if neighbour.size.x > rect.size.x:
+					edges[edge] = edge_counts[neighbour][edge ^ 1] * rect.size.x / neighbour.size.x
+					continue
+				var steps := 1 << (tree_depth - level)
+				var minimum := 1.0
+				var desired := edges[edge]
+				for i in steps:
+					var offset := ((i + 0.5) / steps - 0.5) * rect.size.x
+					var adjacent := _adaptive_leaf_at(boundary + along * offset)
+					if not adjacent.has_area():
+						continue
+					var ratio := rect.size.x / adjacent.size.x
+					minimum = maxf(minimum, ratio)
+					desired = minf(desired, counts[adjacent][1 if edge < 2 else 0] * ratio)
+				edges[edge] = maxf(minimum, pow(2.0, floor(log(desired) / log(2.0))))
+			edge_counts[rect] = edges
+	for rect in leaves:
+		var patch := active[rect]
+		var level := partition[rect]
+		var grid := counts[rect]
+		var encoded := -edge_counts[rect]
+		var current := patch.mesh as PlaneMesh
+		if current == planes[level] or Vector2i(current.subdivide_width + 1, current.subdivide_depth + 1) != grid:
+			var key := Vector3i(level, grid.x, grid.y)
+			if not adaptive_meshes.has(key):
+				var mesh := PlaneMesh.new()
+				mesh.size = planes[level].size
+				mesh.subdivide_width = grid.x - 1
+				mesh.subdivide_depth = grid.y - 1
+				if lightmap_instance.is_valid():
+					mesh.uv2_padding = 0.0
+					mesh.add_uv2 = true
+				if adaptive_meshes.size() >= 128:
+					adaptive_meshes.erase(adaptive_meshes.keys()[0])
+				adaptive_meshes[key] = mesh
+			patch.mesh = adaptive_meshes[key]
+		if patch.get_instance_shader_parameter("patch_segments") != Vector2(grid):
+			patch.set_instance_shader_parameter("patch_segments", Vector2(grid))
+		if patch.get_instance_shader_parameter("edge_strides") != encoded:
+			patch.set_instance_shader_parameter("edge_strides", encoded)
+
+## Find the covering leaf at a normalized point, checking the aligned ancestors.
+func _adaptive_leaf_at(point: Vector2) -> Rect2:
+	if not Rect2(Vector2.ZERO, Vector2.ONE).has_point(point):
+		return Rect2()
+	for level in tree_depth + 1:
+		var width := 1.0 / (1 << level)
+		var rect := Rect2((point / width).floor() * width, Vector2.ONE * width)
+		if partition.has(rect):
+			return rect
+	return Rect2()
+
+## Fit the grid's product to projected area and its aspect ratio to the
+## projected X/Z axes. Use the clipped polygon so the near plane stays finite.
+func _adaptive_grid_counts(camera: Camera3D, rect: Rect2, level: int, old: Vector2i) -> Vector2i:
+	var size := rect.size * metres
+	var lo := (rect.position - Vector2.ONE * 0.5) * metres
+	var hi := lo + size
+	var height := SNOW_MAX_HEIGHT * 0.5
+	var poly := PackedVector3Array([
+		to_global(Vector3(lo.x, height, lo.y)), to_global(Vector3(hi.x, height, lo.y)),
+		to_global(Vector3(hi.x, height, hi.y)), to_global(Vector3(lo.x, height, hi.y))
+	])
+	var minimum := 1 << (tree_depth - level)
+	for plane in adaptive_frustum:
+		var side := 1.0 if plane.distance_to(adaptive_frustum_inside) >= 0.0 else -1.0
+		var clipped := PackedVector3Array()
+		for i in poly.size():
+			var a := poly[i]
+			var b := poly[(i + 1) % poly.size()]
+			var da := plane.distance_to(a) * side
+			var db := plane.distance_to(b) * side
+			if da >= 0.0:
+				clipped.append(a)
+			if (da >= 0.0) != (db >= 0.0):
+				clipped.append(a.lerp(b, da / (da - db)))
+		poly = clipped
+		if poly.size() < 3:
+			return Vector2i.ONE * minimum
+	var ground_area := 0.0
+	var screen_area := 0.0
+	var center := Vector3.ZERO
+	var ground_origin := to_local(poly[0])
+	var screen_origin := camera.unproject_position(poly[0]) * adaptive_scale
+	for i in poly.size():
+		var a := to_local(poly[i]) - ground_origin
+		var b := to_local(poly[(i + 1) % poly.size()]) - ground_origin
+		ground_area += Vector2(a.x, a.z).cross(Vector2(b.x, b.z))
+		var pa := camera.unproject_position(poly[i]) * adaptive_scale - screen_origin
+		var pb := camera.unproject_position(poly[(i + 1) % poly.size()]) * adaptive_scale - screen_origin
+		screen_area += pa.cross(pb)
+		center += poly[i]
+	center /= poly.size()
+	var area_fraction := clampf(absf(ground_area) * 0.5 / (size.x * size.y), 0.001, 1.0)
+	var pixels := minf(absf(screen_area) * 0.5 / area_fraction, adaptive_viewport_size.x * adaptive_viewport_size.y * 2.0)
+	var px := camera.unproject_position(center)
+	var step := 0.005
+	var dx := camera.unproject_position(center + global_basis.x * size.x * step).distance_to(px)
+	var dz := camera.unproject_position(center + global_basis.z * size.y * step).distance_to(px)
+	var aspect := clampf(dx / maxf(dz, 0.001), 0.0625, 16.0)
+	var vertex_count := pixels * adaptive_vertices_per_pixel
+	var ideal := Vector2(sqrt(vertex_count * aspect), sqrt(vertex_count / aspect)) - Vector2.ONE
+	return Vector2i(_adaptive_grid_axis(ideal.x, minimum, old.x), _adaptive_grid_axis(ideal.y, minimum, old.y))
+
+## Discrete reusable meshes with a small dead band around the current grid.
+func _adaptive_grid_axis(ideal: float, minimum: int, old: int) -> int:
+	ideal = clampf(ideal, minimum, 512)
+	if old >= minimum and absf(ideal - old) <= maxf(0.75, old * 0.09):
+		return old
+	var bucket := pow(1.12, round(log(ideal) / log(1.12)))
+	return clampi(roundi(bucket), minimum, 512)
 
 ## Rebind caster geometry only for new or changed leaves. Range changes only
 ## toggle visibility on already configured casters.
@@ -1088,6 +1275,11 @@ func _visit(rect: Rect2, level: int) -> void:
 	var split := level < tree_depth and distance_sq < LOD_1_DIST * (1 << (2 * (tree_depth - level - 1)))
 	if split and prototype_error_px > 0.0 and is_instance_valid(prototype_camera):
 		split = distance_sq < LOD_1_DIST or _prototype_needs_split(rect, center, size)
+	if not split and level < tree_depth and adaptive_target > 0.0:
+		# Free a large projected patch from the per-mesh subdivision ceiling.
+		var counts := _adaptive_grid_counts(prototype_camera, rect, level, Vector2i.ZERO)
+		var threshold := 260 if prototype_splits.has(rect) else 320
+		split = maxi(counts.x, counts.y) > threshold
 	if split:
 		if prototype_error_px > 0.0:
 			prototype_next_splits[rect] = true
@@ -1137,6 +1329,8 @@ func _acquire_patch(rect: Rect2, level: int) -> MeshInstance3D:
 	var patch: MeshInstance3D = _make_patch(level) if pools[level].is_empty() else pools[level].pop_back()
 	var center := (rect.get_center() - Vector2.ONE * 0.5) * metres
 	patch.set_instance_shader_parameter("patch_center", center)
+	patch.mesh = planes[level]
+	patch.set_instance_shader_parameter("patch_segments", Vector2(segments))
 	var size := rect.size * metres
 	var corner := center - size * 0.5
 	patch.custom_aabb = AABB(Vector3(corner.x, 0, corner.y), Vector3(size.x, SNOW_MAX_HEIGHT, size.y))
