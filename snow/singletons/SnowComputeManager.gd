@@ -1,4 +1,8 @@
 extends Node
+## Owns GPU textures, compute passes, dirty rectangles and stamp dispatch.
+## The storage image receives edits. Materials sample the displayed image after filtering and
+## mip generation.
+
 ## Handles all compute related to snow as a singleton.
 # every texture here is related to snow, so I will omit that from their names for simplicity
 var rd : RenderingDevice
@@ -171,6 +175,7 @@ func _dispatch_region(list: int, rect: Rect2i, mip: int, params: PackedByteArray
 	rd.compute_list_dispatch(list, (end.x - start.x + 7) >> 3, (end.y - start.y + 7) >> 3, 1)
 
 # Called when the node enters the scene tree for the first time.
+## Initialize rendering device, shader pipelines and texture resources.
 func _ready() -> void:
 	var base_dir : String = get_script().resource_path.get_base_dir()
 
@@ -195,26 +200,31 @@ func _ready() -> void:
 func get_snow_display_texture() -> Texture2DRD:
 	return displayed_atlas_texture_wrapper
 
+## Build the stamp compute pipeline.
 func _compile_shader() -> void:
 	var spirv: RDShaderSPIRV = ATLAS_SHADER.get_spirv()
 	shader = rd.shader_create_from_spirv(spirv)
 	pipeline = rd.compute_pipeline_create(shader)
 
+## Build the display filtering pipeline.
 func _compile_smoothing_shader() -> void:
 	var spirv: RDShaderSPIRV = SMOOTH_SHADER.get_spirv()
 	smoothing_shader = rd.shader_create_from_spirv(spirv)
 	smoothing_pipeline = rd.compute_pipeline_create(smoothing_shader)
 
+## Compile mip reduction.
 func _compile_mipmap_shader() -> void:
 	var spirv : RDShaderSPIRV = MIPMAP_SHADER.get_spirv()
 	mipmap_shader = rd.shader_create_from_spirv(spirv)
 	mipmap_pipeline = rd.compute_pipeline_create(mipmap_shader)
 
+## Compile noise generation.
 func _compile_noise_shader() -> void:
 	var spirv: RDShaderSPIRV = NOISE_SHADER_DEPRACATED.get_spirv()
 	noise_shader = rd.shader_create_from_spirv(spirv)
 	noise_pipeline = rd.compute_pipeline_create(noise_shader)
 
+## Compile ambient snowfall.
 func _compile_ambient_shader() -> void:
 	var spirv: RDShaderSPIRV = ACCUMULATE_SHADER.get_spirv()
 	ambient_shader = rd.shader_create_from_spirv(spirv)
@@ -281,6 +291,7 @@ func _create_displayed_atlas() -> void:
 	_create_mip_uniform_sets()
 	_create_smoothing_uniform_set()
 
+## Create per-level views of the displayed atlas.
 func _create_displayed_mip_views() -> void:
 	displayed_mip_views.clear()
 
@@ -337,6 +348,7 @@ func _create_smoothing_uniform_set() -> void:
 
 	smoothing_uniform_set = rd.uniform_set_create([uniform_target, uniform_displayed], smoothing_shader, 0)
 
+## Allocate the noise field.
 func _create_noise_image() -> void:
 	var fmt: RDTextureFormat = RDTextureFormat.new()
 	fmt.width = atlas_resolution
@@ -354,6 +366,7 @@ func _create_noise_image() -> void:
 	noise_texture_rd = Texture2DRD.new()
 	noise_texture_rd.texture_rd_rid = noise_image_rd
 
+## Bind noise and atlas for ambient accumulation.
 func _create_ambient_uniform_set() -> void:
 	if ambient_uniform_set.is_valid():
 		rd.free_rid(ambient_uniform_set)
@@ -391,6 +404,7 @@ func _generate_atlas_mipmaps() -> void:
 
 	rd.compute_list_end()
 
+## Populate noise using seed and spatial frequency.
 func generate_noise_map(seed_value: int, frequency: float = 0.01) -> void:
 	# Uniform weather needs no noise texture. Allocate it only on an explicit request.
 	if not noise_image_rd.is_valid():
@@ -422,6 +436,16 @@ func generate_noise_map(seed_value: int, frequency: float = 0.01) -> void:
 	rd.compute_list_dispatch(list, atlas_resolution / 8, atlas_resolution / 8, 1)
 	rd.compute_list_end()
 	noise_ready = true
+
+## Replace the previous map immediately. Subsequent stamps still ease in.
+func publish_initial_atlas() -> void:
+	regions.assign([Rect2i(Vector2i.ZERO, Vector2i.ONE * atlas_resolution)])
+	exact_start = 0
+	_smooth_atlas_step(0.0)
+	_generate_atlas_mipmaps()
+	history.clear()
+	history.append([])
+	settle_frames_left = 0
 
 ## Drain stamps in order, then update each touched display pixel once per frame.
 func _process(delta: float) -> void:
@@ -523,6 +547,7 @@ func _smooth_atlas_step(delta: float) -> void:
 		_dispatch_region(list, regions[i], 0, push_constant)
 	rd.compute_list_end()
 
+## Apply ambient accumulation for elapsed seconds.
 func _ambient_accumulate_step(delta: float) -> void:
 	if not ambient_accumulation_enabled:
 		return

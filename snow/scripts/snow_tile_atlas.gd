@@ -1,6 +1,9 @@
 extends StaticBody3D
 ##Small tile section. samples its snow from the SnowComputeShader singleton. 
 class_name Snow_Tile
+## Defines the base tile interface for collision, deformation, materials and neighbors.
+## World positions, local tile UVs and packed atlas UVs are separate coordinate systems.
+
 enum eventmodes {
 	normal, ##Event does both a visual and logical deformation of the snow.
 	visual, ##Event does a visual deformation of the snow.
@@ -17,6 +20,8 @@ const CPU_HEIGHTMAP_RESOLUTION_REDUCED : int = 13
 const CPU_HEIGHTMAP_SCALE : float = 0.5
 ##LOD level at which shadows are not rendered for the tiles.
 static var SHADOW_quality : int = 3
+## Unified snow geometry only. Independent of atlas and collision resolution.
+static var mesh_quality := 2
 var CPU_grid_thread_mutex_instance_queue : Mutex = Mutex.new()
 var CPU_grid_thread_mutex_instance:Mutex = Mutex.new()
 
@@ -109,6 +114,7 @@ var queued_events : Array[Dictionary] = []
 @export var vertical_shear_correction : bool = false
 
 # Called when the node enters the scene tree for the first time.
+## Initialize tile state and register with the surface manager.
 func _ready() -> void:
 	if pending_position.y > -9999:
 		global_position = pending_position
@@ -134,6 +140,7 @@ func _ready() -> void:
 	prepare_shear_transform()
 	
 var resfactorready : bool = false
+## Prepare distance scaling for mesh detail.
 func prepare_LOD_factor() -> void:
 	if resfactorready:
 		return
@@ -159,6 +166,7 @@ func prepare_LOD_factor() -> void:
 	#resolution_factor *= resolution_factor
 		
 			
+## Advance tile work and refresh distance-dependent detail.
 func _physics_process(delta: float) -> void:
 	#material_setup = false
 	#prepare_material_static()
@@ -248,6 +256,7 @@ func prepare_material_UV() -> void:
 
 
 static var material_setup : bool = false
+## Configure static material parameters.
 static func prepare_material_static() -> void:
 	if material_setup == false:
 		#print("set snow")
@@ -263,6 +272,7 @@ func prepare_collisions() -> void:
 	shape.map_width = CPU_HEIGHTMAP_RESOLUTION_REDUCED
 	coliision.shape = shape
 
+## Discover adjacent surfaces for propagation.
 func prepare_neighbors() -> void:
 	#print("preparing neighbors.")
 	var pos : Vector3i = position.round()
@@ -282,6 +292,7 @@ func prepare_neighbors() -> void:
 
 
 var LOD: int = 0
+## Select geometry detail from camera distance.
 func LOD_mesh_update() -> void:
 	var _LOD : int
 	#more than 20m away
@@ -324,6 +335,7 @@ func LOD_mesh_update() -> void:
 	#print("did some LOD stuff")
 	snow_mesh.set_instance_shader_parameter("lod_level", LOD)
 
+## Apply accumulation to the visual atlas.
 func GPU_snow_accumulation_event(local_uv : Vector2, radius: float, accumulation_intensity: float = 1.0) -> void:
 	GPU_snow_compression_event(local_uv, radius, accumulation_intensity, true)
 ##Simulates a circular snow event on the GPU. it is recommended to call GPU_snow_accumulation_event instead of setting use_Accumulate to true.
@@ -333,6 +345,7 @@ func GPU_snow_compression_event(local_uv : Vector2, radius: float, depth: float 
 	SnowComputeManager.request_stamp(atlas_uv, atlas_radius, depth, int(use_accumulate))
 	
 	return OK
+## Force pending storm changes into physics.
 func CPU_force_blizzard_collisions_update() -> void:
 	if pending_blizzard_accumulation == 0.0:
 		return
@@ -486,6 +499,7 @@ func CPU_snow_compression_event_radial(local_uv : Vector2, radius: float, depth 
 
 	return Rect2i(min_x, min_y, max_x - min_x, max_y - min_y)
 
+## Commit accumulated weather to collision heights.
 func CPU_snow_accumulation_event_blizzard_flush(snow_map : PackedFloat32Array) -> PackedFloat32Array:
 	time_since_blizzard = 0
 	blizzard_time_offset = 0
@@ -577,6 +591,7 @@ func uses_chunk_collisions() -> bool:
 func surface_half_extents() -> Vector2:
 	return Vector2.ONE * (TILE_SIZE * 0.5)
 
+## Check whether the requested radius overlaps a tile boundary.
 func exceeds_current_tile(radius: float, local_uv: Vector2) -> bool:
 	var rad : float = radius / (TILE_SIZE * 2.0)
 	var inside_x : bool = local_uv.x >= rad and local_uv.x <= 1.0 - rad
@@ -614,6 +629,7 @@ func shear_height_offset(location : Vector3) -> float:
 
 #region preset movement effects
 
+## Deform at foot contact with optional visual-only output.
 func on_player_step(world_position: Vector3, collision_height : float = -999.0, visualonly : bool = false) -> void:
 	var local_uv : Vector2 = world_to_tile_uv(world_position)
 	var depth := 0.4
@@ -629,6 +645,7 @@ func on_player_step(world_position: Vector3, collision_height : float = -999.0, 
 	#print("depth is ", depth)
 	return 
 
+## Apply the movement footprint with optional limiting bypass.
 func on_player_move(world_position: Vector3, collision_height : float = -999, visualonly : bool = false, disable_limit : bool = false) -> void:
 	var local_uv : Vector2 = world_to_tile_uv(world_position)
 	var depth := 2.0
@@ -708,6 +725,7 @@ func _on_neightbor_request_compression(world_position: Vector3, depth : float, r
 # src: PackedFloat32Array, flattened src_size x src_size grid, index = y * src_size + x
 # use_min: set true if your depressions are stored as negative values and you want
 #          the deepest point preserved instead of the highest peak
+## Reduce the full square buffer by block extrema. use_min reverses the selection.
 static func downsample_max_pool(src: PackedFloat32Array, src_size: int, dst_size: int, use_min: bool = false) -> PackedFloat32Array:
 	
 	#lprint("main thread id: ", OS.get_main_thread_id(), " | this thread id: ", OS.get_thread_caller_id())
@@ -742,6 +760,7 @@ static func downsample_max_pool(src: PackedFloat32Array, src_size: int, dst_size
 			dst[dr * dst_size + dc] = best
 	return dst
 
+## Compute extrema in the requested dirty region.
 static func _downsample_max_pool_region(
 	src: PackedFloat32Array,
 	src_size: int,
@@ -788,6 +807,7 @@ static func _downsample_max_pool_region(
 
 	return dst
 	
+## Reuse prior reduced samples outside changed bounds and account for blizzard offset.
 static func downsample_max_pool_region(src: PackedFloat32Array, src_size: int, dst_size: int, prev_dst: PackedFloat32Array, dirty_min_x: int, dirty_max_x: int, dirty_min_y: int, dirty_max_y: int, blizzard_offset: float = 0.0, use_min: bool = false) -> PackedFloat32Array:
 	
 	if dirty_max_x < dirty_min_x or dirty_max_y < dirty_min_y:
@@ -852,10 +872,12 @@ static func downsample_max_pool_region(src: PackedFloat32Array, src_size: int, d
 	return dst
 
 
+## Remove this surface from shared tracking.
 func _exit_tree() -> void:
 
 	SnowSurfaceManager.remove_tile(self)
 
+## Finish setup once all surfaces exist.
 func _on_all_tiles_ready() -> void:
 	#print("got tile ready!!!")
 	prepare_neighbors()
@@ -883,6 +905,7 @@ func debug_propagate() -> void:
 		await get_tree().physics_frame
 		SnowSurfaceManager.announce_all_tiles_ready()
 	
+## Find the current camera.
 func _get_camera_3d() -> Camera3D:
 	if !cached_camera:
 		cached_camera = get_viewport().get_camera_3d()
@@ -893,6 +916,7 @@ func _get_camera_distance() -> float:
 	cached_distance_to_cam = _get_camera_3d().global_position.distance_squared_to(global_position)
 	return cached_distance_to_cam
 
+## React to viewport size changes.
 func _on_size_changed() -> void:
 	resfactorready = false
 	prepare_LOD_factor()

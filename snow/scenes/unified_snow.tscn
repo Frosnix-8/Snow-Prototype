@@ -23,7 +23,6 @@ snap_border = false
 source_material = ExtResource("3_3273o")
 levels = 4
 geomorph = true
-segments = 64
 prewarm_per_level = 36
 spacing = 0.25
 chunk_cells = 48

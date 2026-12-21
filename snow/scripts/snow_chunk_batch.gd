@@ -1,7 +1,13 @@
 extends RefCounted
+## Applies snow edits on worker copies of individual collision chunks.
+## Each worker owns one snapshot. Share starting terrain read-only and apply edits in event
+## order.
+
 ## A frozen list of independent height chunks. No scene objects enter the pool.
 
 ## One physics shape's samples in local units, including repeated edge vertices.
+## Owns a rectangular set of collision samples. The worker edits a snapshot until the batch
+## joins.
 class Chunk:
 	## Global grid position and sample count including the last row/column.
 	var origin: Vector2i
@@ -9,9 +15,10 @@ class Chunk:
 	## Editable sample rectangle, excluding pinned outer vertices.
 	var interior: Rect2i
 	## Heights are stored relative to snowfall at the time of the last edit.
-	## Untouched samples share a baseline, including partially filled resets.
+	## Optional immutable starting heights are shared by worker snapshots.
 	var ceiling: float
 	var baseline: float
+	var terrain := PackedFloat32Array()
 	var snowfall := 0.0
 	var edits: Dictionary[int, float] = {}
 	var pinned := PackedInt32Array()
@@ -28,7 +35,9 @@ class Chunk:
 		interior = Rect2i(origin, size).intersection(bounds)
 		ceiling = maximum
 
+	## Convert compression to baseline and clear drift terrain and accumulated state.
 	func reset(compression: float) -> void:
+		terrain = PackedFloat32Array()
 		baseline = ceiling * (1.0 - compression)
 		snowfall = 0.0
 		edits.clear()
@@ -45,6 +54,7 @@ class Chunk:
 	func snapshot() -> Chunk:
 		var copy := Chunk.new(origin, size, interior, ceiling)
 		copy.baseline = baseline
+		copy.terrain = terrain
 		copy.snowfall = snowfall
 		copy.refillable = refillable
 		copy.edits = edits.duplicate()
@@ -63,14 +73,21 @@ class Chunk:
 	## reach the same height as the surrounding snow.
 	func collision_heights() -> PackedFloat32Array:
 		var heights := PackedFloat32Array()
-		heights.resize(size.x * size.y)
 		var background := minf(ceiling, baseline + snowfall)
-		heights.fill(background)
+		if not terrain.is_empty() and snowfall == 0.0:
+			heights = terrain.duplicate()
+		else:
+			heights.resize(size.x * size.y)
+		if terrain.is_empty() or background == ceiling:
+			heights.fill(background)
+		elif snowfall != 0.0:
+			for i in terrain.size():
+				heights[i] = minf(ceiling, terrain[i] + snowfall)
 		for index in pinned:
 			heights[index] = 0.0
 		for index in edits.keys():
 			var height := minf(ceiling, edits[index] + snowfall)
-			if height == background:
+			if height == heights[index]:
 				edits.erase(index)
 			else:
 				heights[index] = height
@@ -96,7 +113,7 @@ class Chunk:
 					continue
 				var i := row + x
 				var amount := strength * smoothstep(0.0, 1.0, 1.0 - distance / reach)
-				var stored: float = edits.get(i, baseline)
+				var stored: float = edits.get(i, baseline if terrain.is_empty() else terrain[i])
 				var old := minf(ceiling, stored + snowfall)
 				var height := minf(ceiling, old + amount) if refill else minf(old, maxf(0.0, ceiling - amount))
 				if height != old:

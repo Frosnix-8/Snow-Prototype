@@ -396,6 +396,65 @@ const BACKGROUND_INTERVAL := 8
 
 ## A reset is a barrier. Discard old results before replacing all buffers.
 func TMP_CPU_heightmap_reset(value: float) -> void:
+	_reset_surface(value, PackedFloat32Array())
+
+## A single compression grid drives both collision vertices and atlas texels.
+func initialize_drifts(noise: FastNoiseLite, compression: float, amplitude: float, atlas: Image,
+		pitch: float = 5.0, strength: float = 0.0, wavelength: float = 2.8, waves: float = 0.0) -> void:
+	var grid := cells + Vector2i.ONE
+	var samples := PackedFloat32Array()
+	samples.resize(grid.x * grid.y)
+	var start := Vector2(global_position.x, global_position.z) - metres * 0.5
+	# Rotate into wind coordinates. Independent, low-frequency bends keep
+	# neighbouring crests related without repeating a fixed wavelength.
+	# Vary the characteristic scales a little per host seed. Keep the RNG
+	# local so surface order and unrelated gameplay draws cannot affect snow.
+	var variation := RandomNumberGenerator.new()
+	variation.seed = noise.seed ^ 0x213af
+	pitch *= variation.randf_range(0.94, 1.06)
+	wavelength *= variation.randf_range(0.94, 1.06)
+	var wind := Vector2.from_angle((noise.seed % 360) * TAU / 360.0)
+	var crosswind := wind.orthogonal()
+	var terrain := FastNoiseLite.new()
+	terrain.seed = noise.seed ^ 0x5a731
+	terrain.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
+	terrain.frequency = 1.0
+	terrain.fractal_type = FastNoiseLite.FRACTAL_NONE
+	var elevation := global_position.y
+	for z in grid.y:
+		for x in grid.x:
+			var point := start + Vector2(x, z) * spacing
+			var detail := noise.get_noise_3d(point.x, elevation, point.y)
+			var u := point.dot(wind)
+			var v := point.dot(crosswind)
+			var bend := terrain.get_noise_3d(u / 9.0, v / 9.0, elevation + 31.7)
+			# Smooth regional offsets change spacing without seams or stretching
+			# the pattern farther from the world origin.
+			var patch := terrain.get_noise_3d(u / 13.0, v / 17.0, elevation + 56.3)
+			var drift := detail
+			if strength > 0.0:
+				# Continuous lobes can join, split and cross any former cell boundary.
+				var broad := terrain.get_noise_3d(u / pitch + bend * 0.32,
+						v / (pitch * 1.27) + detail * 0.13 + patch * 0.12, elevation)
+				var relief := tanh(broad * (1.85 + 0.22 * patch))
+				drift = lerpf(detail, relief, strength * 0.74)
+			if waves > 0.0:
+				# Stretched noise produces wind streaks of varying length and width.
+				var ridge := terrain.get_noise_3d(u / wavelength + bend * 0.65 - patch * 0.15,
+						v / (wavelength * 3.2), elevation + 83.1)
+				ridge *= 1.0 + 0.14 * (1.0 - ridge * ridge)
+				drift = lerpf(drift, ridge, clampf(waves * (1.0 + 0.12 * patch), 0.0, 1.0))
+			samples[z * grid.x + x] = compression - amplitude * clampf(drift, -1.0, 1.0)
+	_reset_surface(compression, samples)
+	var image := Image.create_from_data(grid.x, grid.y, false, Image.FORMAT_RF, samples.to_byte_array())
+	# Grid endpoints are vertices. Crop the extra half-cell at each edge.
+	var margin := Vector2i((Vector2(pixels.size) / Vector2(cells) * 0.5).round())
+	var extent := pixels.size + margin * 2
+	image.resize(extent.x, extent.y, Image.INTERPOLATE_BILINEAR)
+	atlas.blit_rect(image, Rect2i(margin, pixels.size), pixels.position)
+
+## Join prior work before replacing chunk baselines and initial samples.
+func _reset_surface(value: float, samples: PackedFloat32Array) -> void:
 	_join(false)
 	snow_map_CPU = PackedFloat32Array()
 	queued_events.clear()
@@ -407,6 +466,17 @@ func TMP_CPU_heightmap_reset(value: float) -> void:
 	for key in chunks:
 		var chunk := chunks[key]
 		chunk.reset(value)
+		if not samples.is_empty():
+			chunk.terrain.resize(chunk.size.x * chunk.size.y)
+			# Track the lowest starting height for the weather saturation test.
+			chunk.baseline = chunk.ceiling
+			for z in chunk.size.y:
+				var row := (chunk.origin.y + z) * (cells.x + 1) + chunk.origin.x
+				for x in chunk.size.x:
+					var height := chunk.ceiling * (1.0 - samples[row + x])
+					chunk.terrain[z * chunk.size.x + x] = height
+					chunk.baseline = minf(chunk.baseline, height)
+			chunk.refillable = chunk.baseline < chunk.ceiling
 		_upload_heights(key)
 	collisions_changed = false
 	CPU_important_update = false
@@ -481,12 +551,15 @@ func _dispatch() -> void:
 			batch.run(i)
 		_join()
 
+## Include the preceding chunk at shared starting edges.
 func _first_chunk(bounds: Rect2i) -> Vector2i:
 	return (bounds.position - Vector2i.ONE).max(Vector2i.ZERO) / chunk_cells
 
+## Clamp the ending chunk to field cells.
 func _last_chunk(bounds: Rect2i) -> Vector2i:
 	return bounds.end.min(cells - Vector2i.ONE) / chunk_cells
 
+## Translate weather and radial events into chunk work.
 func _chunk_event(event: Dictionary) -> Vector4:
 	if event.has(&"weather"):
 		return Vector4(0, 0, 0, event.weather)
@@ -538,6 +611,7 @@ func _upload_heights(key: Vector2i) -> void:
 		samples.append_array(tail)
 	shape.map_data = samples
 
+## Upload a shape and update publication tracking.
 func _publish_shape(key: Vector2i) -> void:
 	_upload_heights(key)
 	pending_shapes.erase(key)
@@ -645,10 +719,12 @@ func GPU_snow_compression_event(local_uv: Vector2, radius: float, depth: float =
 func on_player_step(world_position: Vector3, collision_height: float = -999.0, visualonly: bool = false) -> void:
 	_stamp_player_contact(world_position, collision_height, 0.7, 0.4, visualonly, 0.0)
 
+## Apply the broader movement footprint.
 func on_player_move(world_position: Vector3, collision_height: float = -999, visualonly: bool = false, disable_limit: bool = false) -> void:
 	# The broad movement stamp targets half a metre above the player's feet.
 	_stamp_player_contact(world_position, collision_height, 1.7, 0.85 if disable_limit else 0.5, visualonly, 0.5)
 
+## Choose visual-only or normal contact processing.
 func _stamp_player_contact(world_position: Vector3, collision_height: float, diameter: float, max_depth: float, visualonly: bool, height_offset: float) -> void:
 	var mode := eventmodes.visual if visualonly else eventmodes.normal
 	if collision_height == -999.0:
@@ -656,6 +732,7 @@ func _stamp_player_contact(world_position: Vector3, collision_height: float, dia
 	else:
 		_stamp_to_height(world_position, collision_height + height_offset, diameter, mode, true, max_depth)
 
+## Convert a world-space contact elevation to local height.
 func _local_height_at(world_position: Vector3, world_height: float) -> float:
 	return to_local(Vector3(world_position.x, world_height, world_position.z)).y
 
