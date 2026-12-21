@@ -1,5 +1,8 @@
 @tool
 extends Snow_Tile
+## Implements rectangular snow fields with chunk physics and adaptive mesh patches.
+## Changing mesh detail must preserve atlas allocation and the physics sample grid.
+
 ## One axis-aligned snow body. Mesh LOD and collision partitions are independent.
 
 ## Local X/Z dimensions in metres, snapped to whole collision cells.
@@ -43,12 +46,48 @@ var texels_per_metre: float:
 		source_material = value
 		if Engine.is_editor_hint() and is_node_ready():
 			_update_editor_material()
-## Maximum quadtree splits. Zero gives a single rectangular snippet.
+## Upper bound on quadtree splits. Mesh quality caps depth at 3, 4 or 5. Zero gives a single rectangular snippet.
 @export_range(0, 7) var levels := 4
 ## Blend toward parent triangles with camera distance before the tree swaps meshes.
 @export var geomorph := true
-## Number of intervals along each edge of a leaf.
-@export_range(8, 128, 8) var segments := 64
+## Use projected LOD, smooth vertex normals, and coarse shadows without a launch override.
+@export var optimized_rendering := false
+## Intervals per leaf, shared by every depth so parent grids align exactly.
+var segments := Vector2i.ZERO
+const INTERVALS_PER_TILE := [32, 64, 128]
+const LAST_LOD := 5
+const QUALITY_DEPTH := [3, 4, 5]
+var tree_depth := 0
+var root_lod := -1
+## Experimental screen error threshold in internal pixels. Zero uses distance LOD.
+var prototype_error_px := 0.0
+## Experimental maximum camera-to-patch distance for snow casters, in metres.
+var prototype_shadow_range := 0.0
+var prototype_coarse_shadows := false
+var prototype_simple_caster := false
+## Keep the smooth vertex profile within its measured screen-density budget at shallow pitch.
+var grazing_density_curve := false
+var grazing_curve_pitch := -1.0
+var lod_reference_segments := Vector2i.ZERO
+var prototype_caster_material: ShaderMaterial
+var prototype_shadow_planes: Dictionary[int, PlaneMesh] = {}
+var prototype_camera: Camera3D
+var prototype_view := Vector3.ZERO
+var prototype_splits: Dictionary[Rect2, bool] = {}
+var prototype_next_splits: Dictionary[Rect2, bool] = {}
+
+## Select rendering experiments without changing the editable atlas or collision grid.
+func configure_rendering_prototype(error_px: float, shadow_range: float, blend_lod: bool, coarse_shadows := false, simple_caster := false) -> void:
+	prototype_error_px = maxf(error_px, 0.0)
+	prototype_shadow_range = maxf(shadow_range, 0.0)
+	geomorph = blend_lod
+	prototype_coarse_shadows = coarse_shadows
+	prototype_simple_caster = simple_caster
+	prototype_splits.clear()
+	shadow_setting = -1
+	focus = Vector3.INF
+	_update_tree()
+
 ## Reserve render nodes per depth during loading. Zero grows the pool on demand.
 @export_range(0, 64) var prewarm_per_level := 36
 ## Uniform spacing of collision samples in metres.
@@ -113,9 +152,11 @@ func _update_editor_mesh() -> void:
 	snow_mesh.set_instance_shader_parameter("preview_compression", 1.0 - lightmap_height / SNOW_MAX_HEIGHT)
 	snow_mesh.set_instance_shader_parameter("detail_repeats", size / TILE_SIZE)
 
+## Apply the preview material.
 func _update_editor_material() -> void:
 	editor_plane.material = source_material
 
+## Snap physical size to valid sample spacing.
 func _grid_size() -> Vector2:
 	if spacing <= 0 or metres.x <= 0 or metres.y <= 0:
 		return metres
@@ -149,8 +190,28 @@ func _print_editor_texture_resolution() -> void:
 			[tile_name, side, side])
 		return
 	var rect: Rect2i = layout[self]
-	print("[SNOW] %s: tile texture %d × %d px in the %d × %d atlas (editor preview)." %
-		[tile_name, rect.size.x, rect.size.y, side, side])
+	var depth := mini(_leaf_depth(), QUALITY_DEPTH[clampi(mesh_quality, 0, 2)])
+	print("[SNOW] %s: tile texture %d × %d px in the %d × %d atlas (editor preview), %s" %
+		[tile_name, rect.size.x, rect.size.y, side, side,
+		_density_summary(_target_segments(depth), depth, rect.size)])
+
+## Compute binary splits from longest side bounded by levels and LAST_LOD.
+func _leaf_depth() -> int:
+	var longest_side := maxf(metres.x, metres.y)
+	return clampi(ceili(log(longest_side / TILE_SIZE) / log(2.0)), 0, mini(levels, LAST_LOD))
+
+## Format mesh and texture density counting shared vertices once.
+func _density_summary(grid: Vector2i, depth: int, texture_size: Vector2i) -> String:
+	# Count shared boundaries once, as in the mesh quality targets.
+	var area := metres.x * metres.y
+	var density := grid.x * grid.y * (1 << (2 * depth)) / area
+	var texels := texture_size.x * texture_size.y / area
+	return "quadtree depth %d, near mesh %.2f vertices/m², %.2f texels/m² (%.5f:1)" % [depth, density, texels, density / texels]
+
+## Emit geometry diagnostics when enabled.
+func _print_mesh_density() -> void:
+	if debug_print:
+		print("[SNOW] %s: %s" % [get_path(), _density_summary(segments, tree_depth, pixels.size)])
 
 ## Assign reservations together. Runtime additions use the unoccupied space.
 func _plan_layout(side: int) -> void:
@@ -200,11 +261,17 @@ func _ready() -> void:
 	material = source_material
 	prepare_material_UV()
 	_find_baked_lightmap()
-	for level in levels + 1:
+	# Avoid subdividing small snippets into tiny leaves. The depth only controls
+	# batching, never the requested number of vertices per metre.
+	var max_depth := _leaf_depth()
+	tree_depth = mini(max_depth, QUALITY_DEPTH[clampi(mesh_quality, 0, 2)])
+	segments = _target_segments()
+	_print_mesh_density()
+	for level in max_depth + 1:
 		var plane := PlaneMesh.new()
 		plane.size = metres / (1 << level)
-		plane.subdivide_width = segments - 1
-		plane.subdivide_depth = segments - 1
+		plane.subdivide_width = segments.x - 1
+		plane.subdivide_depth = segments.y - 1
 		if lightmap_instance.is_valid():
 			plane.uv2_padding = 0.0
 			plane.add_uv2 = true
@@ -217,7 +284,43 @@ func _ready() -> void:
 		TMP_CPU_heightmap_reset(0.0)
 	SnowSurfaceManager.register_tile(self)
 	set_physics_process(true)
-	_update_tree()
+	var prototype_mode := OS.get_environment("SNOWBALLING_SNOW_PROTOTYPE")
+	match prototype_mode:
+		"adaptive":
+			configure_rendering_prototype(1.6, 0.0, true)
+		"direct":
+			configure_rendering_prototype(0.0, 0.0, false)
+		"geometry_pixel":
+			configure_rendering_prototype(1.6, 0.0, false, true)
+		"geometry", "smooth":
+			_enable_optimized_rendering()
+		"smooth_caster":
+			material.set_shader_parameter("prototype_smooth_vertex_normal", true)
+			configure_rendering_prototype(1.6, 0.0, false, true, true)
+		"box":
+			material.set_shader_parameter("prototype_box_gradient", true)
+			configure_rendering_prototype(1.6, 0.0, false, true)
+		"combined":
+			material.set_shader_parameter("prototype_fast_clamp", true)
+			material.set_shader_parameter("prototype_filtered_slope", true)
+			material.set_shader_parameter("prototype_single_tap_averages", true)
+			configure_rendering_prototype(1.6, 26.0, false, true)
+		"":
+			if optimized_rendering:
+				_enable_optimized_rendering()
+			else:
+				_update_tree()
+		_:
+			_update_tree()
+
+## Keep material switches local to this field, including when scenes share a resource.
+func _enable_optimized_rendering() -> void:
+	material = material.duplicate() as ShaderMaterial
+	material.set_shader_parameter("prototype_smooth_vertex_normal", true)
+	for patch in patches:
+		patch.material_override = material
+	grazing_density_curve = true
+	configure_rendering_prototype(1.6, 0.0, false, true)
 
 ## Find the saved assignment for the editor mesh in the enclosing bake scopes.
 func _find_baked_lightmap() -> void:
@@ -635,6 +738,8 @@ func prepare_UV_local() -> void:
 func prepare_material_UV() -> void:
 	if material:
 		material.set_shader_parameter("snow_tex", SnowComputeManager.displayed_atlas_texture_wrapper)
+	if prototype_caster_material:
+		prototype_caster_material.set_shader_parameter("snow_tex", SnowComputeManager.displayed_atlas_texture_wrapper)
 
 ## Unified surfaces never propagate to another reservation.
 func prepare_neighbors() -> void:
@@ -702,6 +807,65 @@ var seams: Dictionary[Rect2, Vector4] = {}
 ## Detect changes from the game's graphics settings even with a stationary camera.
 var shadow_setting := -1
 
+## Match the original 6 m grids at 1080p. Round each axis to an even
+## interval count so adjacent fine leaves meet at a parent vertex.
+static func leaf_segments(size_m: Vector2, height_px: float, quality: int) -> Vector2i:
+	var density: float = INTERVALS_PER_TILE[clampi(quality, 0, 2)] * height_px / (1080.0 * TILE_SIZE)
+	return Vector2i((size_m * (density * 0.5)).round().max(Vector2.ONE)) * 2
+
+## Use scaled viewport height and dimensions at the requested depth.
+func _target_segments(lod: int = tree_depth, apply_grazing_curve := true) -> Vector2i:
+	var vp := get_viewport()
+	var height := vp.get_texture().get_height() * vp.scaling_3d_scale
+	if apply_grazing_curve and grazing_density_curve and grazing_curve_pitch >= 0.0:
+		# Keep the overhead density. Foreshortened snow can use wider grid spacing.
+		height *= lerpf(0.53, 1.0, smoothstep(0.04, 0.74, grazing_curve_pitch))
+	var counts := leaf_segments(metres / (1 << lod), height, mesh_quality)
+	var max_depth := mini(planes.size() - 1, QUALITY_DEPTH[clampi(mesh_quality, 0, 2)]) if not planes.is_empty() else tree_depth
+	if prototype_error_px > 0.0 and lod <= max_depth:
+		# A fine edge can meet any ancestor. Keep every possible stride integral.
+		var alignment := 1 << max_depth
+		counts = Vector2i((Vector2(counts) / alignment).round().max(Vector2.ONE)) * alignment
+	return counts
+
+## Recompute tree depth and plane subdivisions when density changes.
+func _refresh_segments() -> void:
+	var depth := mini(planes.size() - 1, QUALITY_DEPTH[clampi(mesh_quality, 0, 2)])
+	var target := _target_segments(depth)
+	# Keep the patch partition stable when the pitch curve changes mesh density.
+	# Otherwise the error estimate can refine more patches and offset the coarser grids.
+	lod_reference_segments = _target_segments(depth, false) if grazing_density_curve else target
+	if target == segments and depth == tree_depth:
+		return
+	tree_depth = depth
+	root_lod = -1
+	segments = target
+	_print_mesh_density()
+	for plane in planes:
+		plane.subdivide_width = segments.x - 1
+		plane.subdivide_depth = segments.y - 1
+	for patch in patches:
+		patch.set_instance_shader_parameter("patch_segments", Vector2(segments))
+
+## Small fields run out of quadtree depths sooner. Once the whole field
+## is a single patch, continue the same distance ladder on its plane.
+func _update_root_lod(target: Vector3) -> void:
+	var gap := (Vector2(target.x, target.z).abs() - metres * 0.5).max(Vector2.ZERO)
+	var distance_sq := gap.length_squared() + target.y * target.y
+	var lod := tree_depth
+	while lod < LAST_LOD and distance_sq >= LOD_1_DIST * (1 << (2 * lod)):
+		lod += 1
+	if lod == root_lod:
+		return
+	root_lod = lod
+	var counts := _target_segments(lod)
+	planes[0].subdivide_width = counts.x - 1
+	planes[0].subdivide_depth = counts.y - 1
+
+## The nearest split is always 8 m, regardless of the body's extent.
+func _root_distance() -> float:
+	return sqrt(LOD_1_DIST) * 0.5 * (1 << tree_depth)
+
 ## Legacy request to refresh the current camera's partition and shadows.
 func LOD_mesh_update() -> void:
 	_update_tree()
@@ -709,15 +873,31 @@ func LOD_mesh_update() -> void:
 ## Keep unchanged nodes and only submit changed seams when the partition changes.
 func _update_tree() -> void:
 	var camera := get_viewport().get_camera_3d()
+	if grazing_density_curve:
+		var down := 1.0
+		if camera and camera.projection == Camera3D.PROJECTION_PERSPECTIVE:
+			down = maxf(camera.global_basis.z.dot(global_basis.y.normalized()), 0.0)
+		# Ignore small pitch changes so a grid near a quantization edge does not churn.
+		if grazing_curve_pitch < 0.0 or absf(down - grazing_curve_pitch) >= 0.045:
+			grazing_curve_pitch = down
+	_refresh_segments()
 	var target := to_local(camera.global_position) if camera else Vector3.ZERO
-	var shadows_changed := shadow_setting != SHADOW_quality
-	if not shadows_changed and (levels == 0 or focus.distance_squared_to(target) < 1.0):
+	var previous_lod := root_lod
+	_update_root_lod(target)
+	var shadows_changed := shadow_setting != SHADOW_quality or previous_lod != root_lod
+	var view := -camera.global_basis.z if camera else Vector3.ZERO
+	var turned := prototype_error_px > 0.0 and prototype_view.dot(view) < 0.9976
+	if not shadows_changed and not turned and (tree_depth == 0 or focus.distance_squared_to(target) < 1.0):
 		return
 	focus = target
+	prototype_camera = camera
+	prototype_view = view
 	shadow_setting = SHADOW_quality
 	partition.clear()
+	prototype_next_splits.clear()
 	_visit(Rect2(Vector2.ZERO, Vector2.ONE), 0)
-	if not shadows_changed and leaves == partition.keys():
+	prototype_splits.assign(prototype_next_splits)
+	if not shadows_changed and prototype_shadow_range <= 0.0 and leaves == partition.keys():
 		return
 	for rect in leaves:
 		if partition.has(rect):
@@ -736,7 +916,13 @@ func _update_tree() -> void:
 			active[rect] = _acquire_patch(rect, level)
 		var patch := active[rect]
 		if added or shadows_changed:
-			patch.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON if levels - level < SHADOW_quality else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			var lod := tree_depth - level
+			if level == 0:
+				lod = root_lod
+				patch.set_instance_shader_parameter("patch_segments", Vector2(_target_segments(lod)))
+			patch.set_instance_shader_parameter("lod_level", lod)
+			patch.set_instance_shader_parameter("morph_levels", float(tree_depth) if geomorph else 0.0)
+			patch.set_instance_shader_parameter("root_distance", _root_distance())
 		var step := rect.size.x * 0.501
 		var center := rect.get_center()
 		var strides := Vector4(
@@ -744,11 +930,68 @@ func _update_tree() -> void:
 			_edge_stride(center + Vector2.RIGHT * step, rect.size.x),
 			_edge_stride(center + Vector2.UP * step, rect.size.x),
 			_edge_stride(center + Vector2.DOWN * step, rect.size.x))
-		if added or seams[rect] != strides:
+		var seams_changed := added or seams[rect] != strides
+		if seams_changed:
 			patch.set_instance_shader_parameter("edge_strides", strides)
 			seams[rect] = strides
+		if shadows_changed or seams_changed or prototype_shadow_range > 0.0:
+			_sync_patch_shadows(patch, rect, level, strides, shadows_changed or seams_changed)
 		if added:
 			patch.show()
+
+## Rebind caster geometry only for new or changed leaves. Range changes only
+## toggle visibility on already configured casters.
+func _sync_patch_shadows(patch: MeshInstance3D, rect: Rect2, level: int, strides: Vector4, bindings_dirty: bool) -> void:
+	var lod := root_lod if level == 0 else tree_depth - level
+	var cast := lod < SHADOW_quality
+	if prototype_shadow_range > 0.0:
+		var patch_center := (rect.get_center() - Vector2.ONE * 0.5) * metres
+		var gap := ((Vector2(focus.x, focus.z) - patch_center).abs() - rect.size * metres * 0.5).max(Vector2.ZERO)
+		cast = cast and gap.length_squared() < prototype_shadow_range * prototype_shadow_range
+	var caster := patch.get_node_or_null("PrototypeCaster") as MeshInstance3D if not prototype_shadow_planes.is_empty() else null
+	var use_proxy := cast and prototype_coarse_shadows
+	if use_proxy and (bindings_dirty or not caster or not caster.visible):
+		_update_prototype_caster(patch, caster, level, strides)
+	elif not use_proxy and caster and caster.visible:
+		caster.hide()
+	var casting := GeometryInstance3D.SHADOW_CASTING_SETTING_ON if cast and not use_proxy else GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	if patch.cast_shadow != casting:
+		patch.cast_shadow = casting
+
+## Use an independently displaced, lower-density grid in the shadow passes.
+func _update_prototype_caster(patch: MeshInstance3D, caster: MeshInstance3D, level: int, strides: Vector4) -> void:
+	if not caster:
+		caster = MeshInstance3D.new()
+		caster.name = "PrototypeCaster"
+		caster.gi_mode = GeometryInstance3D.GI_MODE_DISABLED
+		caster.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY
+		patch.add_child(caster)
+	if prototype_simple_caster and not prototype_caster_material:
+		prototype_caster_material = ShaderMaterial.new()
+		prototype_caster_material.shader = preload("../shaders/snow_caster_prototype.gdshader")
+		prototype_caster_material.set_shader_parameter("snow_tex", SnowComputeManager.displayed_atlas_texture_wrapper)
+		var height = material.get_shader_parameter("max_height")
+		if height != null:
+			prototype_caster_material.set_shader_parameter("max_height", height)
+	caster.material_override = prototype_caster_material if prototype_simple_caster else material
+	if not prototype_shadow_planes.has(level):
+		var plane := PlaneMesh.new()
+		plane.size = planes[level].size
+		prototype_shadow_planes[level] = plane
+	var coarse: PlaneMesh = prototype_shadow_planes[level]
+	var original: PlaneMesh = planes[level]
+	var alignment := 1 << tree_depth if prototype_error_px > 0.0 and level > 0 else 2
+	var counts := Vector2(original.subdivide_width + 1, original.subdivide_depth + 1)
+	counts = (counts / (2 * alignment)).round().max(Vector2.ONE) * alignment
+	coarse.subdivide_width = int(counts.x) - 1
+	coarse.subdivide_depth = int(counts.y) - 1
+	caster.mesh = coarse
+	caster.custom_aabb = patch.custom_aabb
+	for parameter in [&"surface_bounds", &"snap_border", &"leaf_size", &"patch_extent", &"patch_center", &"UV_local_coordinates"]:
+		caster.set_instance_shader_parameter(parameter, patch.get_instance_shader_parameter(parameter))
+	caster.set_instance_shader_parameter("patch_segments", counts)
+	caster.set_instance_shader_parameter("edge_strides", strides)
+	caster.show()
 
 ## Check only aligned ancestors of the adjacent cell. Equal or finer edges need no stitch.
 func _edge_stride(point: Vector2, width: float) -> float:
@@ -764,11 +1007,32 @@ func _visit(rect: Rect2, level: int) -> void:
 	var center := (rect.get_center() - Vector2.ONE * 0.5) * metres
 	var size := rect.size * metres
 	var gap := ((Vector2(focus.x, focus.z) - center).abs() - size * 0.5).max(Vector2.ZERO)
-	if level < levels and gap.length_squared() + focus.y * focus.y < size.length_squared() * 0.5:
+	var distance_sq := gap.length_squared() + focus.y * focus.y
+	var split := level < tree_depth and distance_sq < LOD_1_DIST * (1 << (2 * (tree_depth - level - 1)))
+	if split and prototype_error_px > 0.0 and is_instance_valid(prototype_camera):
+		split = distance_sq < LOD_1_DIST or _prototype_needs_split(rect, center, size)
+	if split:
+		if prototype_error_px > 0.0:
+			prototype_next_splits[rect] = true
 		for offset in [Vector2.ZERO, Vector2.RIGHT, Vector2.DOWN, Vector2.ONE]:
 			_visit(Rect2(rect.position + offset * rect.size * 0.5, rect.size * 0.5), level + 1)
 		return
 	partition[rect] = level
+
+## Estimate the projected vertical error at the closest point of this patch.
+## This first experiment uses a spacing-based estimate rather than a live atlas error bound.
+func _prototype_needs_split(rect: Rect2, center: Vector2, size: Vector2) -> bool:
+	var closest := Vector2(focus.x, focus.z).clamp(center - size * 0.5, center + size * 0.5)
+	var base := to_global(Vector3(closest.x, SNOW_MAX_HEIGHT * 0.5, closest.y))
+	# Keep distance refinement around the near plane and just behind the camera.
+	if prototype_camera.is_position_behind(base):
+		return true
+	var spacing_m := (size / Vector2(lod_reference_segments)).length()
+	var displaced := base + Vector3.UP * minf(spacing_m * 0.24, 0.15)
+	var error_px := prototype_camera.unproject_position(base).distance_to(prototype_camera.unproject_position(displaced))
+	error_px *= get_viewport().scaling_3d_scale
+	var threshold := prototype_error_px * (0.85 if prototype_splits.has(rect) else 1.15)
+	return error_px > threshold
 
 ## Bind depth-specific resources once, normally while loading the field.
 func _make_patch(level: int) -> MeshInstance3D:
@@ -781,14 +1045,11 @@ func _make_patch(level: int) -> MeshInstance3D:
 		patch.gi_mode = GeometryInstance3D.GI_MODE_STATIC
 	patch.set_instance_shader_parameter("surface_bounds", Vector4(region.position.x, region.position.y, region.end.x, region.end.y))
 	patch.set_instance_shader_parameter("snap_border", snap_border)
-	patch.set_instance_shader_parameter("patch_segments", float(segments))
-	patch.set_instance_shader_parameter("morph_levels", float(levels) if geomorph else 0.0)
-	patch.set_instance_shader_parameter("root_distance", sqrt(metres.length_squared() * 0.5))
+	patch.set_instance_shader_parameter("patch_segments", Vector2(segments))
 	patch.set_instance_shader_parameter("detail_repeats", metres / TILE_SIZE / region.size)
 	patch.set_instance_shader_parameter("baked_ambient_fill", baked_ambient_fill if lightmap_instance.is_valid() else 0.0)
 	patch.set_instance_shader_parameter("leaf_size", metres / (1 << level))
 	patch.set_instance_shader_parameter("patch_extent", region.size / (1 << level))
-	patch.set_instance_shader_parameter("lod_level", levels - level)
 	add_child(patch)
 	patches.append(patch)
 	return patch
