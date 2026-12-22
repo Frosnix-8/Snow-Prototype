@@ -355,10 +355,10 @@ func _enable_optimized_rendering() -> void:
 	for patch in patches:
 		patch.material_override = material
 	grazing_density_curve = true
-	configure_rendering_prototype(1.6, 0.0, false, true)
-
 	if adaptive_vertices_per_pixel > 0.0:
 		_prepare_grids()
+	configure_rendering_prototype(1.6, 0.0, false, true)
+
 ## Find the saved assignment for the editor mesh in the enclosing bake scopes.
 func _find_baked_lightmap() -> void:
 	var scope: Node = self
@@ -1280,8 +1280,6 @@ func _update_prototype_caster(patch: MeshInstance3D, caster: MeshInstance3D, lev
 		if height != null:
 			prototype_caster_material.set_shader_parameter("max_height", height)
 	caster.material_override = prototype_caster_material if prototype_simple_caster else material
-	if not prototype_shadow_planes.has(level):
-		var plane := PlaneMesh.new()
 	var coarse := _shadow_grid(level)
 	var counts := Vector2(coarse.subdivide_width + 1, coarse.subdivide_depth + 1)
 	caster.mesh = coarse
@@ -1294,6 +1292,8 @@ func _update_prototype_caster(patch: MeshInstance3D, caster: MeshInstance3D, lev
 
 ## Prewarm every caster depth in adaptive mode. Resize only on settings changes.
 func _shadow_grid(level: int) -> PlaneMesh:
+	if not prototype_shadow_planes.has(level):
+		var plane := PlaneMesh.new()
 		plane.size = planes[level].size
 		prototype_shadow_planes[level] = plane
 	var coarse: PlaneMesh = prototype_shadow_planes[level]
