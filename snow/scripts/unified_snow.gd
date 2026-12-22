@@ -55,6 +55,13 @@ var texels_per_metre: float:
 ## Target mesh vertices per internal render pixel. Zero uses the grazing profile.
 ## Change in the Remote Inspector while the game is running to compare densities.
 @export_range(0.0, 1.0, 0.01) var adaptive_vertices_per_pixel := 0.0
+## Keep the full target out to this camera distance in metres.
+@export_range(0.0, 256.0, 0.1, "or_greater") var adaptive_density_falloff_start := 4.0
+## Reach the minimum here in metres. End <= start disables distance scaling.
+@export_range(0.0, 512.0, 0.1, "or_greater") var adaptive_density_falloff_end := 0.0
+## Far vertices per internal pixel, capped at the near target before grid rounding.
+@export_range(0.0, 1.0, 0.000001) var adaptive_minimum_density := 0.015625
+var adaptive_distance_settings := Vector3.ZERO
 ## Adaptive meshes use normalized dimensions. The shader expands them to each patch.
 const GRID_AXES: Array[int] = [1, 2, 3, 4, 5, 6, 8, 10, 13, 16, 20, 25, 32, 40, 51, 64, 81, 102, 128, 161, 203, 256, 323, 406, 512]
 ## Share normalized grids across fields with matching lightmap layouts.
@@ -1002,6 +1009,10 @@ func _update_tree() -> void:
 	var density_changed := adaptive_target != (adaptive_vertices_per_pixel if adaptive else 0.0)
 	var adaptive_changed := false
 	if adaptive:
+		var settings := Vector3(adaptive_density_falloff_start, adaptive_density_falloff_end, adaptive_minimum_density)
+		if settings != adaptive_distance_settings:
+			adaptive_distance_settings = settings
+			density_changed = true
 		var pose := camera.global_transform
 		var projection := camera.get_camera_projection()
 		var scale_px := get_viewport().scaling_3d_scale
@@ -1178,6 +1189,21 @@ func _adaptive_leaf_at(point: Vector2) -> Rect2:
 			return rect
 	return Rect2()
 
+## Inverse-distance falloff normalized to hit both endpoints. Use the closest
+## point on the reference plane so large leaves retain detail near the player.
+func _patch_density(lo: Vector2, hi: Vector2, height: float) -> float:
+	var start := adaptive_density_falloff_start
+	var end := adaptive_density_falloff_end
+	if end <= start:
+		return adaptive_vertices_per_pixel
+	var eye := adaptive_camera_transform.origin
+	var local_eye := to_local(eye)
+	var nearest := Vector3(clampf(local_eye.x, lo.x, hi.x), height, clampf(local_eye.z, lo.y, hi.y))
+	var distance := eye.distance_to(to_global(nearest))
+	var t := clampf((distance - start) / (end - start), 0.0, 1.0)
+	var weight := t * end / lerpf(maxf(start, 1.0), end, t)
+	return lerpf(adaptive_vertices_per_pixel, minf(adaptive_minimum_density, adaptive_vertices_per_pixel), weight)
+
 ## Fit the grid's product to projected area and its aspect ratio to the
 ## projected X/Z axes. Use the clipped polygon so the near plane stays finite.
 func _adaptive_grid_counts(camera: Camera3D, rect: Rect2, level: int, old: Vector2i) -> Vector2i:
@@ -1226,7 +1252,7 @@ func _adaptive_grid_counts(camera: Camera3D, rect: Rect2, level: int, old: Vecto
 	var dx := camera.unproject_position(center + global_basis.x * size.x * step).distance_to(px)
 	var dz := camera.unproject_position(center + global_basis.z * size.y * step).distance_to(px)
 	var aspect := clampf(dx / maxf(dz, 0.001), 0.0625, 16.0)
-	var vertex_count := pixels * adaptive_vertices_per_pixel
+	var vertex_count := pixels * _patch_density(lo, hi, height)
 	var ideal := Vector2(sqrt(vertex_count * aspect), sqrt(vertex_count / aspect)) - Vector2.ONE
 	var x := _adaptive_grid_axis(ideal.x, minimum, old.x)
 	# Compensate for rounding one axis when choosing the other.
