@@ -1,20 +1,27 @@
 #[compute]
 #version 450
+// Builds lower-resolution atlas levels.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout(set = 0, binding = 0, r8) uniform readonly image2D source_image;
-layout(set = 0, binding = 1, r8) uniform writeonly image2D destination_image;
+layout(set = 0, binding = 0, r16f) uniform readonly image2D source_image;
+layout(set = 0, binding = 1, r16f) uniform writeonly image2D destination_image;
+
+layout(binding = 2, std430) restrict readonly buffer TileList { int tiles[]; };
+// Aligned tiles reduce to disjoint 1x1 destinations at mip 6.
+layout(push_constant) uniform Params {
+	int side;
+	int full_pass;
+	ivec2 padding;
+} params;
 
 void main() {
 	ivec2 dst = ivec2(gl_GlobalInvocationID.xy);
-
-	ivec2 dst_size = imageSize(destination_image);
-
-	if (dst.x >= dst_size.x || dst.y >= dst_size.y) {
-		return;
+	if (any(greaterThanEqual(dst, ivec2(params.side)))) return;
+	if (params.full_pass == 0) {
+		int key = tiles[gl_WorkGroupID.z];
+		dst += ivec2(key & 255, (key >> 8) & 255) * params.side;
 	}
-
 	ivec2 src = dst * 2;
 
 	float a = imageLoad(source_image, src + ivec2(0, 0)).r;

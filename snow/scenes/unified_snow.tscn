@@ -1,0 +1,36 @@
+[gd_scene format=3 uid="uid://e3ve12bjrlf1"]
+
+[ext_resource type="PackedScene" uid="uid://1g2h8fl72xyg" path="res://addons/dynamic-interactible-snow/snow/scenes/snow-texture-redux.tscn" id="1_base"]
+[ext_resource type="Script" uid="uid://ouc8hhnxfb4o" path="res://addons/dynamic-interactible-snow/snow/scripts/unified_snow.gd" id="2_script"]
+[ext_resource type="Material" uid="uid://bcevsp0b8lo6k" path="res://addons/dynamic-interactible-snow/snow/snow meshes/snow-shader-material.tres" id="3_3273o"]
+
+[sub_resource type="PlaneMesh" id="PlaneMesh_3273o"]
+lightmap_size_hint = Vector2i(482, 482)
+material = ExtResource("3_3273o")
+add_uv2 = true
+size = Vector2(96, 96)
+center_offset = Vector3(0, 1, 0)
+
+[node name="UnifiedSnow" unique_id=1397231583 instance=ExtResource("1_base")]
+script = ExtResource("2_script")
+metres = Vector2(96, 96)
+lightmap_height = 1.0
+baked_ambient_fill = 0.0
+texels_per_square_metre = 0.0
+protect_density = false
+pixels = Rect2i(0, 0, 0, 0)
+snap_border = false
+source_material = ExtResource("3_3273o")
+levels = 4
+geomorph = true
+prewarm_per_level = 36
+spacing = 0.25
+chunk_cells = 48
+
+[node name="SnowMesh" parent="." index="0" unique_id=539090830]
+custom_aabb = AABB(-48, 1, -48, 96, 0, 96)
+gi_mode = 1
+instance_shader_parameters/detail_repeats = Vector2(16, 16)
+instance_shader_parameters/patch_extent = Vector2(1, 1)
+instance_shader_parameters/preview_compression = 0.5
+mesh = SubResource("PlaneMesh_3273o")

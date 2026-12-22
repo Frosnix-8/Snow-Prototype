@@ -1,0 +1,6 @@
+[gd_scene format=3 uid="uid://28jc5i6vxn3e"]
+
+[ext_resource type="Script" uid="uid://0ou4bxbqc0b1" path="res://addons/dynamic-interactible-snow/snow/scripts/snow_region_test.gd" id="1_test"]
+
+[node name="SnowRegionTest" type="Node3D" unique_id=623411298]
+script = ExtResource("1_test")

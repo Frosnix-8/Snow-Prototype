@@ -4,6 +4,8 @@
 resource_name = "sheartest"
 script/source = "@tool
 extends StaticBody3D
+## Preview the reference shear transformation.
+
 @export var correct : bool = true
 @export var x_axis_shear : float = 0.0:
 	set(value):

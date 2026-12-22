@@ -1,4 +1,6 @@
 extends CharacterBody3D
+## Drives movement in the snow test environment.
+
 
 
 const SPEED = 5.0
@@ -124,7 +126,7 @@ func boom() -> void:
 		snow.on_accumulative_exposion(global_position, 10.0, 0.9)
 
 func BFG() -> void:
-	print("BIG FUCKKING BOOM")
+	#print("BIG FUCKKING BOOM")
 	var snow : Snow_Tile = snow_check_ray.get_collider()
 	if !snow:
 		return
@@ -152,5 +154,5 @@ func _unhandled_input(event: InputEvent) -> void:
 	elif event.is_action_pressed("ui_left"):
 		BFG()
 	elif event.is_action_pressed("ui_cancel"):
-		print("toggling blizzard")
+		#print("toggling blizzard")
 		SnowSurfaceManager.debug_toggle_snow_storm(0.1)

@@ -1,6 +1,6 @@
 [gd_scene format=3 uid="uid://c4wev7nhqhbmo"]
 
-[ext_resource type="Script" uid="uid://c32qpu7chesaw" path="res://snow/scripts/debug_character.gd" id="1_6o7pn"]
+[ext_resource type="Script" uid="uid://c32qpu7chesaw" path="res://addons/dynamic-interactible-snow/snow/scripts/debug_character.gd" id="1_6o7pn"]
 
 [sub_resource type="CapsuleMesh" id="CapsuleMesh_ii28r"]
 radial_segments = 8

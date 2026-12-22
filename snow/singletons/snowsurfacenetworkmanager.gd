@@ -20,8 +20,10 @@ func _physics_process(_delta: float) -> void:
 		relay_snow_events()
 	
 # Snowsurfacenetworkmanager.gd — use tile_id instead of NodePath
-##Call to propagate snow events to other peers.
+## Queue a snow event for connected peers. MOVE uses a positive radius to flag the deeper footprint.
 func propagate_snow_event(Tile: Snow_Tile, eventtype: Snow_Tile.eventtypes, where: Vector3, depth_or_height: float, radius: float) -> void:
+	if not multiplayer.has_multiplayer_peer() or multiplayer.multiplayer_peer is OfflineMultiplayerPeer:
+		return
 	var events: Array = [
 		Tile.tile_id,
 		eventtype,
@@ -48,7 +50,7 @@ func peer_receive_snow_event(events: Array[Array]) -> void:
 			missed += 1
 			continue
 		match event[TYPE]:
-			Snow_Tile.eventtypes.MOVE: Tile.on_player_move(event[POS] as Vector3, event[DEPTH] as float, false, true)
+			Snow_Tile.eventtypes.MOVE: Tile.on_player_move(event[POS] as Vector3, event[DEPTH] as float, false, event[RAD] > 0.0, true)
 			Snow_Tile.eventtypes.STEP: Tile.on_player_step(event[POS] as Vector3, event[DEPTH] as float, false, true)
 			Snow_Tile.eventtypes.BOOM: Tile.on_explosion(event[POS] as Vector3, event[RAD], event[DEPTH] as float, false, true)
 			Snow_Tile.eventtypes.ACC_BOOM: Tile.on_accumulative_exposion(event[POS] as Vector3, event[RAD] as float, event[DEPTH] as float, false, true)

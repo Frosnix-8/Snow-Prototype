@@ -1,4 +1,7 @@
 extends Node
+## Queues tile work for background processing.
+## Complete pending work before releasing the tile resources used by the worker.
+
 const MAX_THREADS : int = 3
 var NUM_THREADS : int = clampi(OS.get_processor_count(), 1, MAX_THREADS) 
 

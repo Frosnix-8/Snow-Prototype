@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://ctct023ygo35y"
+path="res://.godot/imported/snow-slopes.glsl-b353fee87bd767582359dc2ecdbe8481.res"
+
+[deps]
+
+source_file="res://addons/dynamic-interactible-snow/snow/compute/snow-slopes.glsl"
+dest_files=["res://.godot/imported/snow-slopes.glsl-b353fee87bd767582359dc2ecdbe8481.res"]
+
+[params]
+
