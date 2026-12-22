@@ -334,7 +334,7 @@ void vertex() {
 void fragment() {
 	vec2 UV_local = UV * (patch_extent.x > 0.0 ? patch_extent : vec2(tile_scale)) + UV_local_coordinates;
 	vec3 base_normal = normalize(NORMAL);
-	vec3 tangent = normalize(TANGENT);
+	vec3 tangent = TANGENT;
 	float handedness = dot(cross(base_normal, tangent), BINORMAL) < 0.0 ? -1.0 : 1.0;
 
 	if (preview_compression < 0.0 && !use_vertex_normals && !prototype_smooth_vertex_normal && update_normal_on_vertex_displace) {
@@ -344,7 +344,7 @@ void fragment() {
 		base_normal = normalize(mat3(VIEW_MATRIX) * MODEL_NORMAL_MATRIX * cross(slope_z, slope_x));
 	}
 	tangent = normalize(tangent - base_normal * dot(tangent, base_normal));
-	vec3 binormal = normalize(cross(base_normal, tangent)) * handedness;
+	vec3 binormal = cross(base_normal, tangent) * handedness;
 
 	float compression = snow_depth(UV_local, 0.0);
 	float local_height = (1.0 - clamp(compression, 0.0, 1.0)) * max_height;
@@ -358,7 +358,6 @@ void fragment() {
 	NORMAL = normalize(mat3(tangent, binormal, base_normal) * vec3(detail_slope, normal_z));
 
 	float depth = patch_extent.x > 0.0 || preview_compression >= 0.0 ? compression : texture(snow_tex, UV_local).r;
-	float detail_reductor_factor;
 	float depth_factor = pow(1.0 - depth, ice_tint_power);
 	vec3 ice_color = mix(ice_shallow_color, ice_deep_color, depth_factor);
 	
@@ -375,18 +374,25 @@ void fragment() {
 	}
 
 	// Measure relief in metres, independent of the overall snow level and glow cutoff.
-	float valley = smoothstep(0.015, 0.10, sample_average_snow_height(UV_local, 3.0) - local_height);
-	// Anchor facets to the atlas across LOD seams. Fade unresolved grains to avoid shimmer.
+	// Derivatives must run before any pixel-dependent branch.
 	vec2 grain = UV_local * vec2(textureSize(snow_tex, 0)) * 4.0;
 	vec2 footprint = fwidth(grain);
 	float resolved = 1.0 - smoothstep(0.35, 1.0, max(footprint.x, footprint.y));
-	vec3 seed = fract(floor(grain).xyx * vec3(0.1031, 0.1030, 0.0973));
-	seed += dot(seed, seed.yxz + 33.33);
-	vec3 random_facet = fract((seed.xxy + seed.yzz) * seed.zyx);
-	float packed_snow = valley * crystal_strength;
-	float facet = packed_snow * resolved * smoothstep(0.82, 0.95, random_facet.z);
-	vec2 tilt = random_facet.xy - 0.5;
-	NORMAL = normalize(NORMAL + facet * (tangent * tilt.x + binormal * tilt.y));
+	float packed_snow = 0.0;
+	float facet = 0.0;
+	// Even a full-height neighbourhood cannot reach the relief threshold here.
+	if (max_height - local_height > 0.015 && crystal_strength > 0.0) {
+		float relief = sample_average_snow_height(UV_local, 3.0) - local_height;
+		packed_snow = smoothstep(0.015, 0.10, relief) * crystal_strength;
+		if (packed_snow * resolved > 0.0) {
+			vec3 seed = fract(floor(grain).xyx * vec3(0.1031, 0.1030, 0.0973));
+			seed += dot(seed, seed.yxz + 33.33);
+			vec3 random_facet = fract((seed.xxy + seed.yzz) * seed.zyx);
+			facet = packed_snow * resolved * smoothstep(0.82, 0.95, random_facet.z);
+			vec2 tilt = random_facet.xy - 0.5;
+			NORMAL = normalize(NORMAL + facet * (tangent * tilt.x + binormal * tilt.y));
+		}
+	}
 	ROUGHNESS = mix(mix(1.0, 0.65, packed_snow), 0.16, facet);
 	SPECULAR = mix(0.5, 0.9, facet);
 

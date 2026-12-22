@@ -56,11 +56,29 @@ var texels_per_metre: float:
 ## Change in the Remote Inspector while the game is running to compare densities.
 @export_range(0.0, 1.0, 0.01) var adaptive_vertices_per_pixel := 0.0
 ## Adaptive meshes use normalized dimensions. The shader expands them to each patch.
-const ADAPTIVE_CACHE_VERTEX_LIMIT := 2_500_000
-var adaptive_meshes: Dictionary[Vector2i, PlaneMesh] = {}
-var adaptive_cache_vertices := 0
-var adaptive_pending: Dictionary[Vector2i, float] = {}
-var adaptive_mesh_ready := false
+const GRID_AXES: Array[int] = [1, 2, 3, 4, 5, 6, 8, 10, 13, 16, 20, 25, 32, 40, 51, 64, 81, 102, 128, 161, 203, 256, 323, 406, 512]
+## Share normalized grids across fields with matching lightmap layouts.
+## Weak references release the library when the last field is freed.
+static var grid_libraries: Dictionary[bool, WeakRef] = {}
+var grid_library: GridLibrary
+
+## Immutable once uploaded. Shader parameters supply each patch's world size.
+class GridLibrary extends RefCounted:
+	var meshes: Dictionary[Vector2i, PlaneMesh] = {}
+
+	func _init(lightmapped: bool) -> void:
+		for x in GRID_AXES:
+			for z in GRID_AXES:
+				var mesh := PlaneMesh.new()
+				mesh.size = Vector2.ONE
+				mesh.subdivide_width = x - 1
+				mesh.subdivide_depth = z - 1
+				if lightmapped:
+					mesh.uv2_padding = 0.0
+					mesh.add_uv2 = true
+				mesh.get_rid()
+				meshes[Vector2i(x, z)] = mesh
+
 var adaptive_camera_transform := Transform3D()
 var adaptive_projection := Projection()
 var adaptive_target := -1.0
@@ -260,7 +278,6 @@ func _ready() -> void:
 	snow_mesh.hide()
 	coliision.disabled = true
 	set_physics_process(false)
-	set_process(false)
 	var side := SnowComputeManager.atlas_resolution
 	if not layout_planned:
 		_plan_layout(side)
@@ -340,6 +357,8 @@ func _enable_optimized_rendering() -> void:
 	grazing_density_curve = true
 	configure_rendering_prototype(1.6, 0.0, false, true)
 
+	if adaptive_vertices_per_pixel > 0.0:
+		_prepare_grids()
 ## Find the saved assignment for the editor mesh in the enclosing bake scopes.
 func _find_baked_lightmap() -> void:
 	var scope: Node = self
@@ -518,35 +537,14 @@ func _physics_process(delta: float) -> void:
 	if ticks % 6 == 0:
 		_update_tree()
 
-## Generate one missing grid per render frame, independently of LOD traversal.
-## Requesting its RID here forces PrimitiveMesh to build before it is assigned.
-func _process(_delta: float) -> void:
-	var grid := Vector2i.ZERO
-	var priority := -1.0
-	for candidate in adaptive_pending:
-		if adaptive_pending[candidate] > priority:
-			grid = candidate
-			priority = adaptive_pending[candidate]
-	adaptive_pending.erase(grid)
-	set_process(not adaptive_pending.is_empty())
-	if grid == Vector2i.ZERO:
-		return
-	var mesh := PlaneMesh.new()
-	mesh.size = Vector2.ONE
-	mesh.subdivide_width = grid.x - 1
-	mesh.subdivide_depth = grid.y - 1
-	if lightmap_instance.is_valid():
-		mesh.uv2_padding = 0.0
-		mesh.add_uv2 = true
-	mesh.get_rid()
-	var vertices := (grid.x + 1) * (grid.y + 1)
-	while adaptive_cache_vertices + vertices > ADAPTIVE_CACHE_VERTEX_LIMIT:
-		var oldest: Vector2i = adaptive_meshes.keys()[0]
-		adaptive_cache_vertices -= (oldest.x + 1) * (oldest.y + 1)
-		adaptive_meshes.erase(oldest)
-	adaptive_meshes[grid] = mesh
-	adaptive_cache_vertices += vertices
-	adaptive_mesh_ready = true
+## Prepare all normalized meshes during loading or on first debug opt-in.
+func _prepare_grids() -> void:
+	var lightmapped := lightmap_instance.is_valid()
+	if grid_libraries.has(lightmapped):
+		grid_library = grid_libraries[lightmapped].get_ref() as GridLibrary
+	if not grid_library:
+		grid_library = GridLibrary.new(lightmapped)
+		grid_libraries[lightmapped] = weakref(grid_library)
 
 ## Store weather in event order so it cannot refill a subsequent footprint early.
 func _apply_weather() -> void:
@@ -1021,31 +1019,40 @@ func _update_tree() -> void:
 			adaptive_frustum_inside = pose.origin - pose.basis.z * (camera.near + camera.far) * 0.5
 	adaptive_target = adaptive_vertices_per_pixel if adaptive else 0.0
 	if density_changed and not adaptive:
-		adaptive_pending.clear()
-		adaptive_mesh_ready = false
-		set_process(false)
+		root_lod = -1
 		for rect in leaves:
 			var patch := active[rect]
 			var level := partition[rect]
 			patch.mesh = planes[level]
-			var grid := Vector2(segments) if level > 0 else Vector2(_target_segments(root_lod))
+			var grid := Vector2(segments)
 			patch.set_instance_shader_parameter("patch_segments", grid)
 			patch.set_instance_shader_parameter("edge_strides", seams[rect])
 	if grazing_density_curve:
 		var down := 1.0
 		if camera and camera.projection == Camera3D.PROJECTION_PERSPECTIVE:
 			down = maxf(camera.global_basis.z.dot(global_basis.y.normalized()), 0.0)
-		# Ignore small pitch changes so a grid near a quantization edge does not churn.
-		if grazing_curve_pitch < 0.0 or absf(down - grazing_curve_pitch) >= 0.045:
+		# Adaptive grids already account for pitch. Keep fallback and caster
+		# meshes at a fixed shallow angle so turns never resize shared planes.
+		if adaptive:
+			grazing_curve_pitch = 0.25
+		elif density_changed or grazing_curve_pitch < 0.0 or absf(down - grazing_curve_pitch) >= 0.10:
 			grazing_curve_pitch = down
 	_refresh_segments()
 	var target := to_local(camera.global_position) if camera else Vector3.ZERO
 	var previous_lod := root_lod
-	_update_root_lod(target)
+	if adaptive:
+		if not grid_library:
+			_prepare_grids()
+		if density_changed or root_lod == -1:
+			for level in tree_depth + 1:
+				_shadow_grid(level).get_rid()
+		root_lod = tree_depth
+	else:
+		_update_root_lod(target)
 	var shadows_changed := shadow_setting != SHADOW_quality or previous_lod != root_lod
 	var view := -camera.global_basis.z if camera else Vector3.ZERO
 	var turned := prototype_error_px > 0.0 and prototype_view.dot(view) < 0.9976
-	if (not shadows_changed and not turned and not density_changed and not adaptive_changed and not adaptive_mesh_ready
+	if (not shadows_changed and not turned and not density_changed and not adaptive_changed
 			and (tree_depth == 0 or focus.distance_squared_to(target) < 1.0)):
 		return
 	focus = target
@@ -1057,7 +1064,7 @@ func _update_tree() -> void:
 	_visit(Rect2(Vector2.ZERO, Vector2.ONE), 0)
 	prototype_splits.assign(prototype_next_splits)
 	if not shadows_changed and prototype_shadow_range <= 0.0 and leaves == partition.keys():
-		if adaptive_changed or adaptive_mesh_ready:
+		if adaptive_changed:
 			_update_adaptive_grids(camera)
 		return
 	for rect in leaves:
@@ -1105,8 +1112,6 @@ func _update_tree() -> void:
 ## Adapt the visible grid to internal render pixels. Shadows keep their own grid.
 ## The frustum-clipped reference plane estimates coverage before scene occlusion.
 func _update_adaptive_grids(camera: Camera3D) -> void:
-	adaptive_mesh_ready = false
-	adaptive_pending.clear()
 	var counts: Dictionary[Rect2, Vector2i] = {}
 	var selected: Dictionary[Rect2, PlaneMesh] = {}
 	for rect in leaves:
@@ -1116,28 +1121,8 @@ func _update_adaptive_grids(camera: Camera3D) -> void:
 		if mesh != planes[level]:
 			old = Vector2i(mesh.subdivide_width + 1, mesh.subdivide_depth + 1)
 		var ideal := _adaptive_grid_counts(camera, rect, level, old)
-		var ready: PlaneMesh = adaptive_meshes.get(ideal)
-		if not ready:
-			var minimum := 1 << (tree_depth - level)
-			var best_score := INF
-			var log_ideal := Vector2(log(ideal.x), log(ideal.y))
-			if old.x >= minimum and old.y >= minimum:
-				ready = mesh
-				best_score = _adaptive_grid_difference(old, log_ideal)
-			for key in adaptive_meshes:
-				if key.x < minimum or key.y < minimum:
-					continue
-				var score := _adaptive_grid_difference(key, log_ideal)
-				if score < best_score:
-					ready = adaptive_meshes[key]
-					best_score = score
-			if best_score > 0.075:
-				var priority := (ideal.x + 1.0) * (ideal.y + 1.0) * minf(best_score, 1.0)
-				adaptive_pending[ideal] = adaptive_pending.get(ideal, 0.0) + priority
-		selected[rect] = ready if ready else planes[level]
-		var grid: PlaneMesh = selected[rect]
-		counts[rect] = Vector2i(grid.subdivide_width + 1, grid.subdivide_depth + 1)
-	set_process(not adaptive_pending.is_empty())
+		selected[rect] = grid_library.meshes[ideal]
+		counts[rect] = ideal
 	var edge_counts: Dictionary[Rect2, Vector4] = {}
 	var edge_offsets := [Vector2.LEFT, Vector2.RIGHT, Vector2.UP, Vector2.DOWN]
 	# Traversal order can place a fine leaf before its coarse neighbour.
@@ -1181,11 +1166,6 @@ func _update_adaptive_grids(camera: Camera3D) -> void:
 			patch.set_instance_shader_parameter("patch_segments", Vector2(grid))
 		if patch.get_instance_shader_parameter("edge_strides") != encoded:
 			patch.set_instance_shader_parameter("edge_strides", encoded)
-
-## Prefer the same vertex budget, with aspect ratio as a secondary constraint.
-func _adaptive_grid_difference(grid: Vector2i, log_ideal: Vector2) -> float:
-	var delta := Vector2(log(grid.x), log(grid.y)) - log_ideal
-	return absf(delta.x + delta.y) + absf(delta.x - delta.y) * 0.35
 
 ## Find the covering leaf at a normalized point, checking the aligned ancestors.
 func _adaptive_leaf_at(point: Vector2) -> Rect2:
@@ -1248,15 +1228,22 @@ func _adaptive_grid_counts(camera: Camera3D, rect: Rect2, level: int, old: Vecto
 	var aspect := clampf(dx / maxf(dz, 0.001), 0.0625, 16.0)
 	var vertex_count := pixels * adaptive_vertices_per_pixel
 	var ideal := Vector2(sqrt(vertex_count * aspect), sqrt(vertex_count / aspect)) - Vector2.ONE
-	return Vector2i(_adaptive_grid_axis(ideal.x, minimum, old.x), _adaptive_grid_axis(ideal.y, minimum, old.y))
+	var x := _adaptive_grid_axis(ideal.x, minimum, old.x)
+	# Compensate for rounding one axis when choosing the other.
+	var adjusted_z := (clampf(ideal.x, minimum, 512) + 1.0) * (ideal.y + 1.0) / (x + 1.0) - 1.0
+	return Vector2i(x, _adaptive_grid_axis(adjusted_z, minimum, old.y))
 
-## Discrete reusable meshes with a small dead band around the current grid.
+## Choose only resident dimensions. Every dyadic seam minimum is in GRID_AXES.
 func _adaptive_grid_axis(ideal: float, minimum: int, old: int) -> int:
 	ideal = clampf(ideal, minimum, 512)
-	if old >= minimum and absf(ideal - old) <= maxf(0.75, old * 0.09):
+	if old >= minimum and absf(ideal - old) <= maxf(0.75, old * 0.15):
 		return old
-	var bucket := pow(1.12, round(log(ideal) / log(1.12)))
-	return clampi(roundi(bucket), minimum, 512)
+	var upper := GRID_AXES.bsearch(ceili(ideal))
+	if upper == 0:
+		return GRID_AXES[0]
+	var low := GRID_AXES[upper - 1]
+	var high := GRID_AXES[upper]
+	return low if ideal * ideal < low * high else high
 
 ## Rebind caster geometry only for new or changed leaves. Range changes only
 ## toggle visibility on already configured casters.
@@ -1295,15 +1282,8 @@ func _update_prototype_caster(patch: MeshInstance3D, caster: MeshInstance3D, lev
 	caster.material_override = prototype_caster_material if prototype_simple_caster else material
 	if not prototype_shadow_planes.has(level):
 		var plane := PlaneMesh.new()
-		plane.size = planes[level].size
-		prototype_shadow_planes[level] = plane
-	var coarse: PlaneMesh = prototype_shadow_planes[level]
-	var original: PlaneMesh = planes[level]
-	var alignment := 1 << tree_depth if prototype_error_px > 0.0 and level > 0 else 2
-	var counts := Vector2(original.subdivide_width + 1, original.subdivide_depth + 1)
-	counts = (counts / (2 * alignment)).round().max(Vector2.ONE) * alignment
-	coarse.subdivide_width = int(counts.x) - 1
-	coarse.subdivide_depth = int(counts.y) - 1
+	var coarse := _shadow_grid(level)
+	var counts := Vector2(coarse.subdivide_width + 1, coarse.subdivide_depth + 1)
 	caster.mesh = coarse
 	caster.custom_aabb = patch.custom_aabb
 	for parameter in [&"surface_bounds", &"snap_border", &"leaf_size", &"patch_extent", &"patch_center", &"UV_local_coordinates"]:
@@ -1311,6 +1291,21 @@ func _update_prototype_caster(patch: MeshInstance3D, caster: MeshInstance3D, lev
 	caster.set_instance_shader_parameter("patch_segments", counts)
 	caster.set_instance_shader_parameter("edge_strides", strides)
 	caster.show()
+
+## Prewarm every caster depth in adaptive mode. Resize only on settings changes.
+func _shadow_grid(level: int) -> PlaneMesh:
+		plane.size = planes[level].size
+		prototype_shadow_planes[level] = plane
+	var coarse: PlaneMesh = prototype_shadow_planes[level]
+	var original: PlaneMesh = planes[level]
+	var alignment := 1 << tree_depth if prototype_error_px > 0.0 and level > 0 else 2
+	var counts := Vector2(original.subdivide_width + 1, original.subdivide_depth + 1)
+	counts = (counts / (2 * alignment)).round().max(Vector2.ONE) * alignment
+	if coarse.subdivide_width != int(counts.x) - 1:
+		coarse.subdivide_width = int(counts.x) - 1
+	if coarse.subdivide_depth != int(counts.y) - 1:
+		coarse.subdivide_depth = int(counts.y) - 1
+	return coarse
 
 ## Check only aligned ancestors of the adjacent cell. Equal or finer edges need no stitch.
 func _edge_stride(point: Vector2, width: float) -> float:
