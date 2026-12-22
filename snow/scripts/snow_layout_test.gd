@@ -1,4 +1,6 @@
 extends Node3D
+## Tests atlas packing with synthetic surfaces.
+
 ## Run in a debug build with the snow autoloads at either atlas resolution.
 
 ## Surface factory for one scene-wide allocation batch.

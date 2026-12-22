@@ -52,10 +52,29 @@ var texels_per_metre: float:
 @export var geomorph := true
 ## Use projected LOD, smooth vertex normals, and coarse shadows without a launch override.
 @export var optimized_rendering := false
-## Target mesh vertices per internal render pixel. Zero uses the grazing profile.
+## Positive enables resident grids. Only experimental irregular LOD uses this
+## as a strict screen target. Zero selects the legacy grazing profile.
 ## Change in the Remote Inspector while the game is running to compare densities.
-@export_range(0.0, 1.0, 0.01) var adaptive_vertices_per_pixel := 0.0
-## Keep the full target out to this camera distance in metres.
+@export_range(0.0, 1.0, 0.000001) var adaptive_vertices_per_pixel := 0.0
+## Discouraged on disturbed snow. Independent X/Z changes can move crater rims.
+@export var experimental_irregular_lod := false
+## Collapse regular dyadic grids onto their parent before sampling the atlas.
+@export var regular_geomorph := true
+## Fade packed-crystal relief from 8 to 16 metres. Retain the broader ice glow.
+@export var fade_distant_crystals := true
+## Transition ends here in metres at the finest level. LOD Aggressiveness scales coarser rings.
+const REGULAR_MORPH_END := 6.0
+var last_regular_morph := false
+var last_crystal_fade := false
+## Regular intervals per patch before the atlas cap. Each split halves spacing.
+@export_enum("16:16", "32:32", "64:64", "128:128", "256:256") var regular_intervals: int = 64
+var previous_regular_intervals := -1
+## Regular linear grid density falls as distance raised to this power. One doubles
+## the range per level. Larger values coarsen sooner beyond the first ring.
+@export_range(0.75, 2.0, 0.05) var lod_aggressiveness := 1.25
+var regular_step := 0.0
+var regular_ranges := PackedFloat32Array()
+## Irregular mode only. Keep the full target out to this camera distance in metres.
 @export_range(0.0, 256.0, 0.1, "or_greater") var adaptive_density_falloff_start := 4.0
 ## Reach the minimum here in metres. End <= start disables distance scaling.
 @export_range(0.0, 512.0, 0.1, "or_greater") var adaptive_density_falloff_end := 0.0
@@ -350,6 +369,7 @@ func _ready() -> void:
 		"":
 			if optimized_rendering:
 				_enable_optimized_rendering()
+				
 			else:
 				_update_tree()
 		_:
@@ -357,7 +377,19 @@ func _ready() -> void:
 
 ## Keep material switches local to this field, including when scenes share a resource.
 func _enable_optimized_rendering() -> void:
+	print("ACTIVATING OPTIMIZED RENDERING")
 	material = material.duplicate() as ShaderMaterial
+	# Compile only the selected experiment. Keep the default shader shared.
+	var shading := OS.get_environment("SNOW_SHADING")
+	if shading.is_empty() and SnowComputeManager.experimental_optimizations_enabled():
+		shading = "all"
+	if shading in ["cache", "relief", "screen", "all"]:
+		var variant := Shader.new()
+		variant.code = ("#define TEST_CACHE\n#define TEST_SCREEN\n" if shading == "all" else "#define TEST_" + shading.to_upper() + "\n") + material.shader.code
+		material.shader = variant
+		if shading in ["cache", "all"]:
+			material.set_shader_parameter("cached_slopes", SnowComputeManager.slope_texture)
+	_cache_snow_bounds()
 	material.set_shader_parameter("prototype_smooth_vertex_normal", true)
 	for patch in patches:
 		patch.material_override = material
@@ -1007,8 +1039,29 @@ func _update_tree() -> void:
 	var adaptive_requested := optimized_rendering and OS.get_environment("SNOWBALLING_SNOW_PROTOTYPE").is_empty()
 	var adaptive := adaptive_requested and adaptive_vertices_per_pixel > 0.0 and camera != null
 	var density_changed := adaptive_target != (adaptive_vertices_per_pixel if adaptive else 0.0)
-	var adaptive_changed := false
-	if adaptive:
+	var regular := adaptive and not experimental_irregular_lod
+	var morph := regular and regular_geomorph
+	var morph_changed := morph != last_regular_morph
+	if regular:
+		var ratio := pow(2.0, 1.0 / clampf(lod_aggressiveness, 0.75, 2.0))
+		if ratio != regular_step or regular_ranges.size() != tree_depth + 1:
+			regular_step = ratio
+			regular_ranges.resize(tree_depth + 1)
+			regular_ranges[0] = REGULAR_MORPH_END
+			for i in range(1, tree_depth + 1):
+				regular_ranges[i] = regular_ranges[i - 1] * ratio
+			material.set_shader_parameter("regular_step", ratio)
+			prototype_splits.clear()
+			morph_changed = true
+	last_regular_morph = morph
+	if adaptive_requested and last_crystal_fade != fade_distant_crystals:
+		material.set_shader_parameter("fade_distant_crystals", fade_distant_crystals)
+		last_crystal_fade = fade_distant_crystals
+	var intervals := regular_intervals if regular else 0
+	density_changed = density_changed or previous_regular_intervals != intervals
+	previous_regular_intervals = intervals
+	var adaptive_changed := density_changed
+	if adaptive and not regular:
 		var settings := Vector3(adaptive_density_falloff_start, adaptive_density_falloff_end, adaptive_minimum_density)
 		if settings != adaptive_distance_settings:
 			adaptive_distance_settings = settings
@@ -1060,9 +1113,9 @@ func _update_tree() -> void:
 		root_lod = tree_depth
 	else:
 		_update_root_lod(target)
-	var shadows_changed := shadow_setting != SHADOW_quality or previous_lod != root_lod
+	var shadows_changed := morph_changed or shadow_setting != SHADOW_quality or previous_lod != root_lod
 	var view := -camera.global_basis.z if camera else Vector3.ZERO
-	var turned := prototype_error_px > 0.0 and prototype_view.dot(view) < 0.9976
+	var turned := not regular and prototype_error_px > 0.0 and prototype_view.dot(view) < 0.9976
 	if (not shadows_changed and not turned and not density_changed and not adaptive_changed
 			and (tree_depth == 0 or focus.distance_squared_to(target) < 1.0)):
 		return
@@ -1100,8 +1153,10 @@ func _update_tree() -> void:
 				lod = root_lod
 				patch.set_instance_shader_parameter("patch_segments", Vector2(_target_segments(lod)))
 			patch.set_instance_shader_parameter("lod_level", lod)
-			patch.set_instance_shader_parameter("morph_levels", float(tree_depth) if geomorph else 0.0)
-			patch.set_instance_shader_parameter("root_distance", _root_distance())
+			# Negative levels select the lightweight regular path without another instance uniform.
+			var levels_to_blend := -float(tree_depth) if morph else (float(tree_depth) if geomorph and not adaptive else 0.0)
+			patch.set_instance_shader_parameter("morph_levels", levels_to_blend)
+			patch.set_instance_shader_parameter("root_distance", regular_ranges[lod] if morph else _root_distance())
 		var step := rect.size.x * 0.501
 		var center := rect.get_center()
 		var strides := Vector4(
@@ -1131,7 +1186,12 @@ func _update_adaptive_grids(camera: Camera3D) -> void:
 		var old := Vector2i.ZERO
 		if mesh != planes[level]:
 			old = Vector2i(mesh.subdivide_width + 1, mesh.subdivide_depth + 1)
-		var ideal := _adaptive_grid_counts(camera, rect, level, old)
+		var ideal := _regular_grid(level)
+		if experimental_irregular_lod:
+			ideal = _adaptive_grid_counts(camera, rect, level, old)
+			var minimum := 1 << (tree_depth - level)
+			ideal.x = _limit_axis(ideal.x, pixels.size.x >> level, minimum)
+			ideal.y = _limit_axis(ideal.y, pixels.size.y >> level, minimum)
 		selected[rect] = grid_library.meshes[ideal]
 		counts[rect] = ideal
 	var edge_counts: Dictionary[Rect2, Vector4] = {}
@@ -1188,6 +1248,21 @@ func _adaptive_leaf_at(point: Vector2) -> Rect2:
 		if partition.has(rect):
 			return rect
 	return Rect2()
+
+## Keep experimental axes resident even when the atlas cap falls between buckets.
+func _limit_axis(count: int, available: int, minimum: int) -> int:
+	if count <= available:
+		return count
+	return GRID_AXES[GRID_AXES.bsearch(maxi(available, minimum), false) - 1]
+
+## Use a nested lattice, capped by the actual allocated heightmap at the
+## finest leaf. Coarser leaves retain the same interval count over more land.
+func _regular_grid(level: int) -> Vector2i:
+	var limit := mini(regular_intervals, mini(pixels.size.x, pixels.size.y) >> tree_depth)
+	var intervals := 1 << (tree_depth - level)
+	while intervals * 2 <= mini(limit, 512):
+		intervals *= 2
+	return Vector2i.ONE * intervals
 
 ## Inverse-distance falloff normalized to hit both endpoints. Use the closest
 ## point on the reference plane so large leaves retain detail near the player.
@@ -1349,15 +1424,25 @@ func _visit(rect: Rect2, level: int) -> void:
 	var gap := ((Vector2(focus.x, focus.z) - center).abs() - size * 0.5).max(Vector2.ZERO)
 	var distance_sq := gap.length_squared() + focus.y * focus.y
 	var split := level < tree_depth and distance_sq < LOD_1_DIST * (1 << (2 * (tree_depth - level - 1)))
-	if split and prototype_error_px > 0.0 and is_instance_valid(prototype_camera):
+	var regular := adaptive_target > 0.0 and not experimental_irregular_lod
+	if regular and level < tree_depth:
+		# Match the shader reference plane in XYZ. Reserve extra travel for
+		# the six-tick tree cadence independently of snow compression.
+		var vertical := focus.y - SNOW_MAX_HEIGHT * 0.5
+		distance_sq = gap.length_squared() + vertical * vertical
+		var reach := regular_ranges[tree_depth - level - 1] * (7.0 / 6.0)
+		if prototype_splits.has(rect):
+			reach *= 1.12
+		split = distance_sq < reach * reach
+	elif split and prototype_error_px > 0.0 and is_instance_valid(prototype_camera):
 		split = distance_sq < LOD_1_DIST or _prototype_needs_split(rect, center, size)
-	if not split and level < tree_depth and adaptive_target > 0.0:
+	if not regular and not split and level < tree_depth and adaptive_target > 0.0:
 		# Free a large projected patch from the per-mesh subdivision ceiling.
 		var counts := _adaptive_grid_counts(prototype_camera, rect, level, Vector2i.ZERO)
 		var threshold := 172 if prototype_splits.has(rect) else 208
 		split = maxi(counts.x, counts.y) > threshold
 	if split:
-		if prototype_error_px > 0.0:
+		if regular or prototype_error_px > 0.0:
 			prototype_next_splits[rect] = true
 		for offset in [Vector2.ZERO, Vector2.RIGHT, Vector2.DOWN, Vector2.ONE]:
 			_visit(Rect2(rect.position + offset * rect.size * 0.5, rect.size * 0.5), level + 1)
@@ -1442,3 +1527,13 @@ func update_collision() -> void:
 ## Deprecated queue drain for callers that require immediate physics.
 func flush_queued_compression_events() -> void:
 	CPU_collision_update()
+
+## Cache valid texel centres in atlas UVs on this field's private material.
+## Empty mip interiors keep the shader's small-reservation fallback.
+func _cache_snow_bounds() -> void:
+	for mip in [0, 3, 6]:
+		var side := float(SnowComputeManager.atlas_resolution) / float(1 << mip)
+		var lo := ((region.position * side).ceil() + Vector2.ONE * 0.5) / side
+		var hi := ((region.end * side).floor() - Vector2.ONE * 0.5) / side
+		var bounds := Vector4(lo.x, lo.y, hi.x, hi.y) if lo.x <= hi.x and lo.y <= hi.y else Vector4.ZERO
+		material.set_shader_parameter("atlas_bounds_%d" % mip, bounds)

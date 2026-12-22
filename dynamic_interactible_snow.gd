@@ -1,5 +1,7 @@
 @tool
 extends EditorPlugin
+## Registers the snow plugin and handles editor enable and disable.
+
 
 const NAME : StringName = &"The Dynamic Interactible Snow Plugin"
 func _enable_plugin() -> void:

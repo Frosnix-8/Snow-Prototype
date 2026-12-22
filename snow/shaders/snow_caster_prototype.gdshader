@@ -2,6 +2,7 @@
 shader_type spatial;
 render_mode unshaded, depth_draw_opaque;
 
+global uniform float snowfall_offset;
 uniform sampler2D snow_tex : filter_linear, repeat_disable;
 uniform float max_height = 2.0;
 instance uniform vec2 patch_center;
@@ -28,6 +29,6 @@ void vertex() {
 		vec2 hi = (floor(surface_bounds.zw * texels) - 0.5) / texels;
 		float compression = textureLod(snow_tex, clamp(atlas_uv, lo, hi), 0.0).r;
 		vec3 local_up = normalize((inverse(MODEL_MATRIX) * vec4(0.0, 1.0, 0.0, 0.0)).xyz);
-		VERTEX += local_up * (1.0 - clamp(compression, 0.0, 1.0)) * max_height;
+		VERTEX += local_up * (1.0 - clamp(compression - snowfall_offset, 0.0, 1.0)) * max_height;
 	}
 }

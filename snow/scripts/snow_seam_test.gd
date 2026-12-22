@@ -1,4 +1,6 @@
 extends Node3D
+## Detects gaps along adjoining snow boundaries.
+
 ## Move sideways at the demo speed and detect exposed background inside the field.
 ## Run with physics interpolation enabled and --fixed-fps 120 for two draws per tick.
 

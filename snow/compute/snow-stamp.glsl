@@ -1,10 +1,8 @@
 #[compute]
 #version 450
+// Applies queued snow edits to storage pixels.
 
-// GLSL compute shader
-// Purpose: apply ONE stamp to the shared snow atlas per dispatch.
-// The CPU dispatches only enough threads to cover the stamp's bounding box,
-// and pixel_offset shifts those threads to the box's position in the atlas.
+// One ordered list per 64x64 tile. One writer per pixel.
 // Convention: black (0.0) = full snow, white (1.0) = fully compressed.
 
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -20,50 +18,40 @@ struct Stamp {
 	ivec2 pixel_end; // exclusive region limit after rounding up dispatch groups
 	float value;
 	uint operation;
+	ivec2 pixel_start;
+	ivec2 padding;
 };
 
 layout(binding = 1, std430) restrict readonly buffer StampBuffer {
 	Stamp stamps[];
 };
 
-layout(push_constant) uniform Params {
-	ivec2 pixel_offset; // top-left pixel of the stamp's bounding box
-	int stamp_index;    // which stamp in the buffer this dispatch applies
-	int _pad;           // push constants must be a multiple of 16 bytes
-} params;
+// Triples of tile coordinates, word offset and count, followed by stamp indices.
+layout(binding = 2, std430) restrict readonly buffer BinBuffer { int words[]; };
+
+// Decode before max/refill and encode once after all overlapping operations.
+layout(push_constant) uniform Weather { vec4 offset; } weather;
 
 void main() {
-	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + params.pixel_offset;
-	ivec2 atlas_size = imageSize(snow_atlas);
-
-	// guard: the dispatch is rounded up to 8x8 groups, so it can overshoot the atlas edge
-	if (pixel.x >= atlas_size.x || pixel.y >= atlas_size.y) {
-		return;
+	int header = int(gl_WorkGroupID.z) * 3;
+	int key = words[header];
+	ivec2 pixel = ivec2(key & 255, key >> 8) * 64 + ivec2(gl_GlobalInvocationID.xy);
+	vec2 uv = (vec2(pixel) + 0.5) / vec2(imageSize(snow_atlas));
+	int start = words[header + 1];
+	int end = start + words[header + 2];
+	float result = clamp(imageLoad(snow_atlas, pixel).r - weather.offset.x, 0.0, 1.0);
+	bool touched = false;
+	for (int i = start; i < end; ++i) {
+		Stamp s = stamps[words[i]];
+		if (any(lessThan(pixel, s.pixel_start)) || any(greaterThanEqual(pixel, s.pixel_end))) continue;
+		vec2 d = (uv - s.uv_center) / s.radii;
+		float dist_sq = dot(d, d);
+		if (dist_sq >= 1.0) continue;
+		float weight = smoothstep(0.0, 1.0, 1.0 - sqrt(dist_sq));
+		float value = clamp(s.value * weight, 0.0, 1.0);
+		if (s.operation == OP_MAX_COMPRESS) result = max(result, value);
+		else if (s.operation == OP_ACCUMULATE) result = max(result - value, 0.0);
+		touched = true;
 	}
-
-	Stamp s = stamps[params.stamp_index];
-	if (any(greaterThanEqual(pixel, s.pixel_end))) return;
-	vec2 uv = (vec2(pixel) + 0.5) / vec2(atlas_size);
-
-	// squared distance first, so pixels outside the stamp skip the sqrt
-	vec2 d = (uv - s.uv_center) / s.radii;
-	float dist_sq = dot(d, d);
-	if (dist_sq >= 1.0) {
-		return;
-	}
-
-	float result = imageLoad(snow_atlas, pixel).r;
-
-	float t = 1.0 - sqrt(dist_sq);
-	float falloff = smoothstep(0.0, 1.0, t);
-	float stamp_value = clamp(s.value * falloff, 0.0, 1.0);
-
-	if (s.operation == OP_MAX_COMPRESS) {
-		result = max(result, stamp_value);
-	}
-	else if (s.operation == OP_ACCUMULATE) {
-		result = max(result - stamp_value, 0.0);
-	}
-
-	imageStore(snow_atlas, pixel, vec4(result));
+	if (touched) imageStore(snow_atlas, pixel, vec4(result + weather.offset.x));
 }

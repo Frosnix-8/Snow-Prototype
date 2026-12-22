@@ -1,4 +1,6 @@
 extends Node3D
+## Exercises surface behavior in a standalone physics scene.
+
 ## Run this scene directly. Move with arrows, compress with left click, refill with right.
 
 ## Start with a visible depression on each surface.

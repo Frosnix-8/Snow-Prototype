@@ -1,5 +1,6 @@
 #[compute]
 #version 450
+// Reduces floating-point snow heights into coarser mip levels.
 
 // 8x8 threads per group. This matches the "size / 8" dispatch in _generate_atlas_mipmaps().
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;

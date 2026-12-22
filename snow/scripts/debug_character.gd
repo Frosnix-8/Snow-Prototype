@@ -1,4 +1,6 @@
 extends CharacterBody3D
+## Drives movement in the snow test environment.
+
 
 
 const SPEED = 5.0

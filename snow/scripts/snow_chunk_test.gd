@@ -1,4 +1,6 @@
 extends Node3D
+## Checks chunk collision updates, mesh quality and distance behavior.
+
 ## Run this scene in a debug build with the snow autoloads enabled.
 
 ## Compare identical storm and footprint streams across both scheduling modes.
@@ -10,6 +12,23 @@ func _ready() -> void:
 	var camera := Camera3D.new()
 	add_child(camera)
 	camera.make_current()
+	# Equivalent world-space density, independent of rectangular leaf size.
+	var snow = field.get_script()
+	for quality in 3:
+		var count := 32 << quality
+		assert(snow.leaf_segments(Vector2(6, 6), 1080, quality) == Vector2i.ONE * count)
+		assert(snow.leaf_segments(Vector2(3, 6), 2160, quality) == Vector2i(1, 2) * count)
+	var original_quality := Snow_Tile.mesh_quality
+	var atlas_rect: Rect2i = field.pixels
+	for quality in [0, 1, 2, original_quality]:
+		Snow_Tile.mesh_quality = quality
+		field.LOD_mesh_update()
+		assert(field.pixels == atlas_rect)
+		assert(field.tree_depth == mini(4, 3 + quality))
+		assert(field.partition.values().max() == field.tree_depth)
+		for plane: PlaneMesh in field.planes:
+			assert(plane.subdivide_width + 1 == field.segments.x)
+			assert(plane.subdivide_depth + 1 == field.segments.y)
 	var reserve: int = field.patches.size()
 	for x in range(-48, 49, 2):
 		var previous: Dictionary = field.active.duplicate()
@@ -99,6 +118,12 @@ func _ready() -> void:
 	snippet.snap_border = true
 	snippet.levels = 0
 	add_child(snippet)
+	camera.position = Vector3(0, 150, 0)
+	snippet.LOD_mesh_update()
+	assert(snippet.root_lod == 5)
+	camera.position = Vector3(0, 2, 0)
+	snippet.LOD_mesh_update()
+	assert(snippet.root_lod == 0)
 	snippet.CPU_snow_compression_event(Vector2(16.0 / 24, 0.4), 2.0, 0.5)
 	snippet.pending_blizzard_accumulation = 0.1
 	snippet.CPU_force_blizzard_collisions_update()

@@ -1,4 +1,7 @@
 extends RefCounted
+## Packs surface rectangles into a shared texture.
+## The resulting pixel rectangles must agree with the UVs used for both stamps and display.
+
 ## Startup-only packing. Keys are surfaces, values are exclusive-end pixel rectangles.
 
 ## Plan a whole entering scene before any surface binds a material. Already live
