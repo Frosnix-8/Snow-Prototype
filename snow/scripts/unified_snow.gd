@@ -813,7 +813,7 @@ func on_player_move(world_position: Vector3, collision_height: float = -999, vis
 func _stamp_player_contact(world_position: Vector3, collision_height: float, diameter: float, max_depth: float, visualonly: bool, height_offset: float) -> void:
 	var mode := eventmodes.visual if visualonly else eventmodes.normal
 	if collision_height == -999.0:
-		on_compression_event(world_position, max_depth, diameter, mode, true)
+		on_compression_event(world_position, max_depth, diameter, mode, true, true)
 	else:
 		_stamp_to_height(world_position, collision_height + height_offset, diameter, mode, true, max_depth)
 
@@ -827,11 +827,12 @@ func on_compression_event_auto_depth(world_position: Vector3, collision_height: 
 	_stamp_to_height(world_position, collision_height, radius, mode, disable_propagate)
 
 ## Convert the event's lowest point to a target against the fixed snow base.
+## Unified callers already own replication. Skip the inherited legacy tile-ID relay.
 func _stamp_to_height(world_position: Vector3, world_height: float, diameter: float, mode: eventmodes, disable_propagate: bool, max_depth: float = 1.0) -> void:
 	var height := _local_height_at(world_position, world_height)
 	var depth := clampf(1.0 - height / SNOW_MAX_HEIGHT, 0.0, max_depth)
 	if depth > 0.0:
-		on_compression_event(world_position, depth, diameter, mode, disable_propagate)
+		on_compression_event(world_position, depth, diameter, mode, disable_propagate, true)
 
 ## Integrate the storm rate once for both representations.
 func on_accumulate_event(world_position: Vector3, radius: float, accumulation_intensity: float = 0.005, visualonly: bool = false, _is_large_event: bool = false, _do_not_rpc: bool = false) -> void:
