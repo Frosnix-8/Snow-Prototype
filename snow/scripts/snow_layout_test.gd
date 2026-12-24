@@ -31,7 +31,7 @@ func _ready() -> void:
 	var late = _surface(scene, Vector2(1, 2), 1024)
 	assert(late.pixels.size == Vector2i(32, 64) and a.pixels == previous)
 	for body in scene.get_children():
-		assert(SnowSurfaceManager.Tiles.has(body))
+		assert(SnowSurfaceManager.surfaces.has(body))
 		assert(Rect2i(0, 0, side, side).encloses(body.pixels))
 		for other in scene.get_children():
 			assert(other == body or not body.pixels.intersects(other.pixels))

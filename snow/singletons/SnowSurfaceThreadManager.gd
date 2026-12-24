@@ -1,66 +1,62 @@
 extends Node
-## Queues tile work for background processing.
-## Complete pending work before releasing the tile resources used by the worker.
+## Worker threads that evaluate the collision of legacy tiles.
+##
+## Unified snow uses the engine's WorkerThreadPool instead and never queues anything here.
 
-const MAX_THREADS : int = 3
-var NUM_THREADS : int = clampi(OS.get_processor_count(), 1, MAX_THREADS) 
+const MAX_THREADS := 3
+var NUM_THREADS := clampi(OS.get_processor_count(), 1, MAX_THREADS)
 
-var threads : Array[Thread] = []
-var job_queue : Array[Snow_Tile] = []
-var queue_mutex : Mutex = Mutex.new()
-var queue_semaphore : Semaphore = Semaphore.new()
-var running : bool = true
+## Print the number of threads at startup.
+@export var debug_print := false
+
+var threads: Array[Thread] = []
+## Tiles waiting for a worker, without duplicates. Guarded by [member queue_mutex].
+var job_queue: Array[LegacySnowTile] = []
+var queue_mutex := Mutex.new()
+## Counts the queued jobs and lets idle workers sleep.
+var queue_semaphore := Semaphore.new()
+var running := true
 
 func _init() -> void:
 	for i in NUM_THREADS:
-		var t := Thread.new()
-		t.start(_worker_loop)
-		threads.append(t)
-	print("initiated SNOWSURFACETHREADMANAGER with ", NUM_THREADS, " threads.")
+		var thread := Thread.new()
+		thread.start(_worker_loop)
+		threads.append(thread)
+	if debug_print:
+		print("[SNOW] Started ", NUM_THREADS, " legacy tile threads.")
 
-func enqueue_tile(tile: Snow_Tile) -> void:
+## Ask a worker to evaluate the queued stamps of [param tile].
+func enqueue_tile(tile: LegacySnowTile) -> void:
 	queue_mutex.lock()
-	if tile not in job_queue: # avoid duplicate entries if already pending
+	if tile not in job_queue:
 		job_queue.append(tile)
 	queue_mutex.unlock()
 	queue_semaphore.post()
 
-func enqueue_tiles(tiles : Array[Snow_Tile]) -> void:
-	queue_mutex.lock()
-	for x in tiles.size():
-		if tiles[x] not in job_queue:
-			job_queue.append(tiles[x])
-	queue_mutex.unlock()
-	queue_semaphore.post(tiles.size())
-	print("queued a bunch of tiles")
-	
-#func _process(delta: float) -> void:
-	#if SnowSurfaceManager.blizzard_active:
-		#queue_semaphore.post()
-
+## Body of each worker. Sleeps until a tile is queued.
 func _worker_loop() -> void:
 	while running:
-		queue_semaphore.wait() # blocks until work is posted, no busy-spin
+		queue_semaphore.wait()
 		queue_mutex.lock()
 		if job_queue.is_empty():
 			queue_mutex.unlock()
 			continue
-		var tile : Snow_Tile = job_queue.pop_front()
+		var tile: LegacySnowTile = job_queue.pop_front()
 		queue_mutex.unlock()
 		if is_instance_valid(tile):
-			#print("intiating some thread stuff")
-			Snow_Tile.CPU_workerthread_compute_pending_events(tile)
+			LegacySnowTile.process_queued_stamps(tile)
 		else:
 			push_warning("attempted to access invalid tile ", tile)
 
+## Wake and join every worker. Safe to call twice.
 func shutdown() -> void:
-	if !running:
+	if not running:
 		return
 	running = false
 	for i in threads.size():
-		queue_semaphore.post() # wake threads so they can exit
-	for t in threads:
-		t.wait_to_finish()
+		queue_semaphore.post()
+	for thread in threads:
+		thread.wait_to_finish()
 
 func _exit_tree() -> void:
 	shutdown()

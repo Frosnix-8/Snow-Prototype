@@ -1,42 +1,46 @@
 extends Node
-## Registers surfaces, resets shared snow, controls storms and queries nearby tiles.
-## Public reset heights run from empty to full. The atlas stores the complementary compression.
+## The list of every snow surface in play, plus what acts on all of them: resets, starting drifts and snowstorms.
+##
+## Reset heights run from 0 (bare ground) to 1 (full snow). The atlas and the surfaces store the complement,
+## called compression.
 
-##Manager of snow surfaces in the game.
-#class_name Snow_Surface_Manager
+## Emitted when a map has finished placing its snow.
 signal all_tiles_ready
-var tiles_by_id: Dictionary[int, Snow_Tile] = {}
-var Tiles : Array[Snow_Tile]
-var snow_mat : ShaderMaterial = preload("../../snow/snow meshes/snow-shader-material.tres")
+## Every surface in play. A surface adds itself when ready and leaves with the tree.
+var surfaces: Array[SnowSurface] = []
+## True while snow is falling.
 var blizzard_active : bool = false
+## Normalized height gained per second during a storm.
 var blizzard_accumulation_rate : float = 0.1
-enum eventtypes {
-	RADIAL, ##Event that has a radius,
-	BLIZZARD, ##Event that accumulates every tile.
-}
-var ticks : int = 0
+## Print each full reset of the snow.
+@export var debug_print := false
+## Widest stamp in metres that another peer may send. A scoop, the largest one in play, sends 6.
+const MAX_REMOTE_STAMP_DIAMETER := 10.0
 
-## Register a tile for spatial queries and network event lookup.
-func register_tile(tile : Snow_Tile) -> void:
-	Tiles.append(tile)
-	tiles_by_id[tile.tile_id] = tile
+## True when a stamp received from another peer is safe to apply. Each peer stamps its own scoops
+## and kicks at once, so this only stops broken numbers and stamps that would clear a whole field.
+func is_remote_stamp_plausible(world_position: Vector3, collision_height: float, diameter: float) -> bool:
+	return world_position.is_finite() and is_finite(collision_height) \
+		and diameter > 0.0 and diameter <= MAX_REMOTE_STAMP_DIAMETER
 
-## Erase the tile from the active list.
-func remove_tile(tile : Snow_Tile) -> void:
-	Tiles.erase(tile)
-	tiles_by_id.erase(tile.tile_id)
+## Add a surface to [member surfaces].
+func register_surface(surface: SnowSurface) -> void:
+	surfaces.append(surface)
 
-func get_tile_by_id(id: int) -> Snow_Tile:
-	return tiles_by_id.get(id, null)
-##sets to... whatever you choose here. higher is taller snow.
+## Remove a surface from [member surfaces].
+func unregister_surface(surface: SnowSurface) -> void:
+	surfaces.erase(surface)
+
+## Discard every edit and level all snow at [param height], from 0 (bare ground) to 1 (full snow).
 func reset_all_snow(height: float = 1.0) -> void:
-	print("resetting snow")
-	height = 1.0 - height
-	#height = 
-	SnowComputeManager._create_atlas(height)
-	for x in Tiles:
-		x.TMP_CPU_heightmap_reset(height)
+	if debug_print:
+		print("[SNOW] Resetting all snow to ", height)
+	var compression := 1.0 - height
+	SnowComputeManager._create_atlas(compression)
+	for surface in surfaces:
+		surface.reset_collision_heights(compression)
 
+## Start a map from wind drifts. See [method SnowSurface.initialize_drifts] for the shape parameters.
 ## Build the atlas once at load time. No persistent noise texture is needed.
 func reset_drifted_snow(noise: FastNoiseLite, height: float, amplitude: float,
 		pitch: float = 5.0, strength: float = 0.0, wavelength: float = 2.8, waves: float = 0.0) -> void:
@@ -49,11 +53,8 @@ func reset_drifted_snow(noise: FastNoiseLite, height: float, amplitude: float,
 	var compression := 1.0 - height
 	var atlas := Image.create_empty(side, side, false, Image.FORMAT_RF)
 	atlas.fill(Color(compression, 0, 0))
-	for tile in Tiles:
-		if tile.has_method("initialize_drifts"):
-			tile.initialize_drifts(noise, compression, amplitude, atlas, pitch, strength, wavelength, waves)
-		else:
-			tile.TMP_CPU_heightmap_reset(compression)
+	for surface in surfaces:
+		surface.initialize_drifts(noise, compression, amplitude, atlas, pitch, strength, wavelength, waves)
 	gpu._create_atlas(compression)
 	if gpu.rd.texture_update(gpu.atlas_texture, 0, atlas.get_data()) != OK:
 		push_error("Snow upload failed, reverting collision and rendering to uniform snow.")
@@ -64,29 +65,16 @@ func reset_drifted_snow(noise: FastNoiseLite, height: float, amplitude: float,
 func announce_all_tiles_ready() -> void:
 	all_tiles_ready.emit()
 
-#func _input(event: InputEvent) -> void:
-	#if event.is_action_pressed("shinify", true):
-		#var n : float = snow_mat.get_shader_parameter("ice_glow_strength")
-		#snow_mat.set_shader_parameter("ice_glow_strength", n + 0.1)
-	#elif event.is_action_pressed("deshinify", true):
-		#var n : float = snow_mat.get_shader_parameter("ice_glow_strength")
-		#snow_mat.set_shader_parameter("ice_glow_strength", max(n - 0.1, 0.0))
-
-
-## Intersect an XZ circle with each surface rectangle using closest points.
-func get_tiles_in_radius(world_position: Vector3, radius: float) -> Array[Snow_Tile]:
-	var result : Array[Snow_Tile] = []
-	#radius *= 1.0 #padding
-
-	for tile : Snow_Tile in Tiles:
-		var half_size := tile.surface_half_extents()
-		var closest_x : float = clampf(world_position.x, tile.global_position.x - half_size.x, tile.global_position.x + half_size.x)
-		var closest_z : float = clampf(world_position.z, tile.global_position.z - half_size.y, tile.global_position.z + half_size.y)
-		var dx : float = world_position.x - closest_x
-		var dz : float = world_position.z - closest_z
-		if (dx * dx + dz * dz) <= radius * radius:
-			result.append(tile)
-	#print("there are ", result.size(), " tiles around the master.")
+## Every surface that a horizontal circle touches. Unlike stamps, this takes a radius in metres.
+func get_surfaces_in_radius(world_position: Vector3, radius: float) -> Array[SnowSurface]:
+	var result: Array[SnowSurface] = []
+	var point := Vector2(world_position.x, world_position.z)
+	for surface in surfaces:
+		var center := Vector2(surface.global_position.x, surface.global_position.z)
+		var half_size := surface.half_extents()
+		var closest := point.clamp(center - half_size, center + half_size)
+		if point.distance_squared_to(closest) <= radius * radius:
+			result.append(surface)
 	return result
 
 ## Toggle at zero, force on above zero or off below zero and return active state.
@@ -99,7 +87,7 @@ func debug_toggle_snow_storm(rate: float = 0.1, force: int = 0) -> bool:
 		activate_snow_storm(rate)
 		return true
 	return SnowComputeManager.ambient_accumulation_enabled
-##begins slowly accumulating snow.
+## Start a snowstorm on every peer. [param rate] is the normalized height gained per second.
 @rpc("authority", "call_remote", "reliable")
 func activate_snow_storm(rate: float = 0.1) -> void:
 	#print("starting snow blizzard")
@@ -112,7 +100,7 @@ func activate_snow_storm(rate: float = 0.1) -> void:
 	SnowComputeManager.ambient_accumulation_rate = rate
 	blizzard_accumulation_rate = rate
 
-## Stop accumulation.
+## Stop the snowstorm on every peer.
 @rpc("authority", "call_remote", "reliable")
 func deactivate_snow_storm() -> void:
 	#print("stopping snow blizzard")
@@ -123,4 +111,4 @@ func deactivate_snow_storm() -> void:
 
 ## Set shared snow shadow quality.
 func set_shadow_quality(level : int = 3) -> void:
-	Snow_Tile.SHADOW_quality = level
+	SnowSurface.shadow_quality = level

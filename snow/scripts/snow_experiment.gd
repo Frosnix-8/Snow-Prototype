@@ -5,8 +5,8 @@ extends Node3D
 
 ## Start with a visible depression on each surface.
 func _ready() -> void:
-	$Field.on_explosion(Vector3(43, 0, 0), 14.0, 0.9)
-	$Snippet.on_explosion($Snippet.position, 5.0, 0.8)
+	$Field.dig_crater(Vector3(43, 0, 0), 14.0, 0.9)
+	$Snippet.dig_crater($Snippet.position, 5.0, 0.8)
 
 ## Cast against layer eight during physics so the demo uses the gameplay entry points.
 func _physics_process(delta: float) -> void:
@@ -23,6 +23,6 @@ func _physics_process(delta: float) -> void:
 	if hit.is_empty():
 		return
 	if refill:
-		hit.collider.on_accumulative_exposion(hit.position, 8.0, 0.8)
+		hit.collider.add_snow(hit.position, 8.0, 0.8)
 	else:
-		hit.collider.on_explosion(hit.position, 5.0, 0.9)
+		hit.collider.dig_crater(hit.position, 5.0, 0.9)

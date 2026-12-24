@@ -1,60 +1,65 @@
 extends Node
-enum eventtypes {
-	MOVE,
-	STEP,
-	BOOM,
-	ACC_BOOM,
-	COMPRESSION,
-	ACCUMULATION
+## Sends the stamps of legacy tiles to the other peers in small batches.
+##
+## Only [LegacySnowTile] uses this. Unified snow sends [code]compress_to_height[/code] directly through RPC, and
+## each peer replays the footsteps and craters it already knows about.
+
+## Which editing function to replay. Values travel between peers, so keep their order.
+enum SnowEvent {
+	TRAIL, ## [code]stamp_trail[/code]. A positive diameter marks a deep trail.
+	STEP, ## [code]stamp_footstep[/code].
+	CRATER, ## [code]dig_crater[/code] with a normalized depth.
+	COMPRESSION, ## [code]compress_by_depth[/code].
+	ADD, ## [code]add_snow[/code]. The depth field carries the rate.
 }
-const ID := 0
-const TYPE := 1
-const POS := 2
-const DEPTH := 3
-const RAD := 4
+## Order of the fields in one queued event.
+enum Field { TILE_ID, EVENT, POSITION, DEPTH, DIAMETER }
+
+## Physics ticks between two batches.
+const SEND_INTERVAL := 4
+
+## Legacy tiles by the ID they share on every peer. Tiles add and remove themselves.
+var tiles_by_id: Dictionary[int, LegacySnowTile] = {}
+## Events waiting for the next batch.
 var pending_events: Array[Array] = []
-var ticks : int = 0
+var ticks := 0
+
 func _physics_process(_delta: float) -> void:
 	ticks += 1
-	if ticks % 4 == 0:
-		relay_snow_events()
-	
-# Snowsurfacenetworkmanager.gd — use tile_id instead of NodePath
-## Queue a snow event for connected peers. MOVE uses a positive radius to flag the deeper footprint.
-func propagate_snow_event(Tile: Snow_Tile, eventtype: Snow_Tile.eventtypes, where: Vector3, depth_or_height: float, radius: float) -> void:
+	if ticks % SEND_INTERVAL == 0:
+		_send_events()
+
+## Queue one stamp for the other peers. Does nothing offline.
+## [param depth_or_height] is whatever the matching editing function takes in that position.
+func queue_event(tile: LegacySnowTile, event: SnowEvent, world_position: Vector3, depth_or_height: float, diameter: float) -> void:
 	if not multiplayer.has_multiplayer_peer() or multiplayer.multiplayer_peer is OfflineMultiplayerPeer:
 		return
-	var events: Array = [
-		Tile.tile_id,
-		eventtype,
-		where,
-		depth_or_height,
-		radius
-	]
-	pending_events.append(events)
+	pending_events.append([tile.tile_id, event, world_position, depth_or_height, diameter])
 
-func relay_snow_events() -> void:
+## Send the waiting batch.
+func _send_events() -> void:
 	if pending_events.is_empty():
 		return
-	peer_receive_snow_event.rpc(pending_events)
+	_receive_events.rpc(pending_events)
 	pending_events.clear()
 
+## Replay the stamps of another peer without relaying them again.
 @rpc("any_peer", "call_remote", "reliable")
-func peer_receive_snow_event(events: Array[Array]) -> void:
-	if events.is_empty():
-		return
-	var missed: int = 0
+func _receive_events(events: Array[Array]) -> void:
+	var missed := 0
 	for event in events:
-		var Tile: Snow_Tile = SnowSurfaceManager.get_tile_by_id(event[ID])
-		if !Tile:
+		var tile: LegacySnowTile = tiles_by_id.get(event[Field.TILE_ID])
+		if tile == null:
 			missed += 1
 			continue
-		match event[TYPE]:
-			Snow_Tile.eventtypes.MOVE: Tile.on_player_move(event[POS] as Vector3, event[DEPTH] as float, false, event[RAD] > 0.0, true)
-			Snow_Tile.eventtypes.STEP: Tile.on_player_step(event[POS] as Vector3, event[DEPTH] as float, false, true)
-			Snow_Tile.eventtypes.BOOM: Tile.on_explosion(event[POS] as Vector3, event[RAD], event[DEPTH] as float, false, true)
-			Snow_Tile.eventtypes.ACC_BOOM: Tile.on_accumulative_exposion(event[POS] as Vector3, event[RAD] as float, event[DEPTH] as float, false, true)
-			Snow_Tile.eventtypes.COMPRESSION: Tile.on_compression_event(event[POS] as Vector3, event[DEPTH] as float, event[RAD] as float, Snow_Tile.eventmodes.normal, false, true)
-			Snow_Tile.eventtypes.ACCUMULATION: Tile.on_accumulate_event(event[POS] as Vector3, event[RAD] as float, event[DEPTH] as float, false, false, true)
+		var where: Vector3 = event[Field.POSITION]
+		var depth: float = event[Field.DEPTH]
+		var diameter: float = event[Field.DIAMETER]
+		match event[Field.EVENT]:
+			SnowEvent.TRAIL: tile.stamp_trail(where, depth, false, diameter > 0.0, true)
+			SnowEvent.STEP: tile.stamp_footstep(where, depth, false, true)
+			SnowEvent.CRATER: tile.dig_crater(where, diameter, depth, false, true)
+			SnowEvent.COMPRESSION: tile.compress_by_depth(where, depth, diameter, SnowSurface.StampMode.BOTH, false, true)
+			SnowEvent.ADD: tile.add_snow(where, diameter, depth, false, true)
 	if missed > 0:
 		push_warning("dropped %d snow events, tile_id not found on this peer" % missed)

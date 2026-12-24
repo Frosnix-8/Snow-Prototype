@@ -18,11 +18,11 @@ func _ready() -> void:
 		var count := 32 << quality
 		assert(snow.leaf_segments(Vector2(6, 6), 1080, quality) == Vector2i.ONE * count)
 		assert(snow.leaf_segments(Vector2(3, 6), 2160, quality) == Vector2i(1, 2) * count)
-	var original_quality := Snow_Tile.mesh_quality
+	var original_quality := SnowSurface.mesh_quality
 	var atlas_rect: Rect2i = field.pixels
 	for quality in [0, 1, 2, original_quality]:
-		Snow_Tile.mesh_quality = quality
-		field.LOD_mesh_update()
+		SnowSurface.mesh_quality = quality
+		field.update_level_of_detail()
 		assert(field.pixels == atlas_rect)
 		assert(field.tree_depth == mini(4, 3 + quality))
 		assert(field.partition.values().max() == field.tree_depth)
@@ -33,7 +33,7 @@ func _ready() -> void:
 	for x in range(-48, 49, 2):
 		var previous: Dictionary = field.active.duplicate()
 		camera.position = Vector3(x, 9, 12)
-		field.LOD_mesh_update()
+		field.update_level_of_detail()
 		var area := 0.0
 		for rect: Rect2 in field.leaves:
 			area += rect.get_area()
@@ -49,18 +49,18 @@ func _ready() -> void:
 				assert(field._edge_stride(point, rect.size.x) == stride)
 		assert(area == 1.0 and field.patches.size() == reserve)
 	var center := Vector2(0.5, 0.5)
-	field.CPU_queue_event_radial(center, 24, 0.5)
+	field.queue_collision_stamp(center, 24, 0.5)
 	field.set_physics_process(true)
 	for tick in 30:
 		await get_tree().physics_frame
-		if field.queued_events.is_empty() and field.pending_shapes.is_empty():
+		if field.queued_edits.is_empty() and field.pending_shapes.is_empty():
 			break
 	field.set_physics_process(false)
-	assert(field.queued_events.is_empty() and field.snow_map_CPU[192 * 385 + 192] == 1.0)
+	assert(field.queued_edits.is_empty() and field.published_heights[192 * 385 + 192] == 1.0)
 	# Scoop hints must not bypass the upload budget or starve distant snow.
-	field.TMP_CPU_heightmap_reset(0.5)
-	field.pending_blizzard_accumulation = 0.1
-	field._dispatch()
+	field.reset_collision_heights(0.5)
+	field.pending_snowfall = 0.1
+	field._start_chunk_workers()
 	var count: int = field.pending_shapes.size()
 	var near_key := Vector2i(6, 6)
 	var far_key := Vector2i.ZERO
@@ -78,37 +78,37 @@ func _ready() -> void:
 	var reference := PackedFloat32Array()
 	for threaded in [false, true]:
 		field.use_thread = threaded
-		field.TMP_CPU_heightmap_reset(0.75)
+		field.reset_collision_heights(0.75)
 		for i in 12:
-			field.on_accumulative_exposion(Vector3.ZERO, 24.0, 0.002)
-		field._dispatch()
+			field.add_snow(Vector3.ZERO, 24.0, 0.002)
+		field._start_chunk_workers()
 		if threaded:
 			assert(field.group_id >= 0)
-		field.on_accumulative_explosion(Vector3.ZERO, 24.0, 20.0)
-		field.CPU_collision_update()
-		var actual: float = field.snow_map_CPU[192 * 385 + 192]
+		field.add_snow(Vector3.ZERO, 24.0, 20.0)
+		field.publish_collision_now()
+		var actual: float = field.published_heights[192 * 385 + 192]
 		assert(is_equal_approx(actual, minf(2.0, 0.5 + 2.0 * 20.024 * 2.55 * field.get_physics_process_delta_time())))
-		field.pending_blizzard_accumulation = 0.1
-		field.on_player_step(Vector3.ZERO)
-		field.on_player_move(Vector3(1, 0, 0))
-		field.CPU_important_update = true
-		field._physics_process(0.0)
-		assert(field.queued_events.is_empty())
+		field.pending_snowfall = 0.1
+		field.stamp_footstep(Vector3.ZERO)
+		field.stamp_trail(Vector3(1, 0, 0))
+		field.publish_collision_now()
+		assert(field.queued_edits.is_empty())
 		assert(field.shapes[Vector2i(3, 3)].map_data[-1] == field.shapes[Vector2i(4, 4)].map_data[0])
 		if threaded:
-			assert(field.snow_map_CPU == reference)
+			assert(field.published_heights == reference)
 		else:
-			reference = field.snow_map_CPU
-	field.CPU_queue_event_radial(center, 24, 1)
-	field._dispatch()
-	field.TMP_CPU_heightmap_reset(0.0)
-	assert(field.group_id == -1 and field.queued_events.is_empty())
-	assert(field.snow_map_CPU[192 * 385 + 192] == 2.0)
-	assert(SnowSurfaceManager.get_tiles_in_radius(Vector3(47, 0, 0), 0.1).has(field))
-	field.CPU_snow_compression_event(center, 1.0, 0.5)
-	assert(field.snow_map_CPU[192 * 385 + 192] == 1.0)
-	field.CPU_queue_event_radial(center, 24, 1)
-	field._dispatch()
+			reference = field.published_heights
+	field.queue_collision_stamp(center, 24, 1)
+	field._start_chunk_workers()
+	field.reset_collision_heights(0.0)
+	assert(field.group_id == -1 and field.queued_edits.is_empty())
+	assert(field.published_heights[192 * 385 + 192] == 2.0)
+	assert(SnowSurfaceManager.get_surfaces_in_radius(Vector3(47, 0, 0), 0.1).has(field))
+	field.queue_collision_stamp(center, 1.0, 0.5)
+	field.publish_collision_now()
+	assert(field.published_heights[192 * 385 + 192] == 1.0)
+	field.queue_collision_stamp(center, 24, 1)
+	field._start_chunk_workers()
 	field.free()
 
 	# Non-square, partial final chunks, pinned edges and a shared interior corner.
@@ -119,24 +119,24 @@ func _ready() -> void:
 	snippet.levels = 0
 	add_child(snippet)
 	camera.position = Vector3(0, 150, 0)
-	snippet.LOD_mesh_update()
+	snippet.update_level_of_detail()
 	assert(snippet.root_lod == 5)
 	camera.position = Vector3(0, 2, 0)
-	snippet.LOD_mesh_update()
+	snippet.update_level_of_detail()
 	assert(snippet.root_lod == 0)
-	snippet.CPU_snow_compression_event(Vector2(16.0 / 24, 0.4), 2.0, 0.5)
-	snippet.pending_blizzard_accumulation = 0.1
-	snippet.CPU_force_blizzard_collisions_update()
-	assert(snippet.snow_map_CPU[0] == 0.0 and snippet.snow_map_CPU[-1] == 0.0)
-	assert(is_equal_approx(snippet.snow_map_CPU[16 * 25 + 16], 1.1))
+	snippet.queue_collision_stamp(Vector2(16.0 / 24, 0.4), 2.0, 0.5)
+	snippet.pending_snowfall = 0.1
+	snippet.publish_collision_now()
+	assert(snippet.published_heights[0] == 0.0 and snippet.published_heights[-1] == 0.0)
+	assert(is_equal_approx(snippet.published_heights[16 * 25 + 16], 1.1))
 	assert(snippet.shapes[Vector2i.ZERO].map_data[-1] == snippet.shapes[Vector2i.ONE].map_data[0])
 	snippet.free()
 
 	# Legacy storage must remain independently writable.
 	var tile = preload("../scenes/snow-texture-redux.tscn").instantiate()
 	add_child(tile)
-	tile.TMP_CPU_heightmap_reset(0.5)
-	assert(tile.snow_map_CPU.size() == 1024 and tile.snow_map_CPU[0] == 2.0)
+	tile.reset_collision_heights(0.5)
+	assert(tile.collision_grid.size() == 1024 and tile.collision_grid[0] == 2.0)
 	tile.free()
 	print("Snow chunk checks passed")
 	get_tree().quit()

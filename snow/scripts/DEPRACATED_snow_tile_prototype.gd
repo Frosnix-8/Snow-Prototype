@@ -71,7 +71,7 @@ func _ready() -> void:
 			for y in range(10):
 				
 				await get_tree().physics_frame
-				#var new_tile : Snow_Tile= snow_tile.instantiate()
+				#var new_tile : SnowSurface= snow_tile.instantiate()
 				#new_tile.debug_propagate_large_area = false
 				#get_parent().add_child(new_tile)
 				#new_tile.global_position = global_position + Vector3(x - 5, 0, y - 5) * TILE_SIZE
@@ -121,7 +121,7 @@ static func _thread_process() -> void:
 		CPU_grid_thread_mutex.unlock()
 			
 		
-		var job_owner : Snow_Tile = current_job[&"job_owner"]
+		var job_owner : SnowSurface = current_job[&"job_owner"]
 		job_owner.CPU_grid_thread_mutex_instance.lock()
 		prints.call_deferred("thread has received a job from", job_owner)
 		var source_array : PackedFloat32Array = current_job[&"snow_map_CPU"]
@@ -412,8 +412,8 @@ func _unhandled_input(event: InputEvent) -> void:
 		update_collision()
 		
 
-#func queue_bake(tile: Snow_Tile) -> void:
-	#WorkerThreadPool.add_task(bake_snow_compression_threaded.bind(Snow_Tile))
+#func queue_bake(tile: SnowSurface) -> void:
+	#WorkerThreadPool.add_task(bake_snow_compression_threaded.bind(SnowSurface))
 
 
 func _on_idle_time() -> void:

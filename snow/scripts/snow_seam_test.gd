@@ -35,7 +35,7 @@ func _ready() -> void:
 	field.snap_border = true
 	view.add_child(field)
 	for x in range(-18, 19, 6):
-		field.on_explosion(Vector3(x, 0, 3), 5.0, 0.9)
+		field.dig_crater(Vector3(x, 0, 3), 5.0, 0.9)
 	var sun := DirectionalLight3D.new()
 	sun.rotation.x = -1.0
 	view.add_child(sun)

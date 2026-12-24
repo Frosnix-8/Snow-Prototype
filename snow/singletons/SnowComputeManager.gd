@@ -3,8 +3,10 @@ extends Node
 ## The storage image receives edits. Materials sample the displayed image after filtering and
 ## mip generation.
 
-## Handles all compute related to snow as a singleton.
-# every texture here is related to snow, so I will omit that from their names for simplicity
+## Every texture here belongs to the snow, so their names do not repeat it.
+
+## Print the atlas resolution at startup.
+@export var debug_print := false
 var rd : RenderingDevice
 
 # --- DYNAMIC PATH REFACTOR ---
@@ -170,7 +172,8 @@ func _ready() -> void:
 	_create_atlas()
 	tile_buffer = rd.storage_buffer_create(4 * (atlas_resolution >> 6) * (atlas_resolution >> 6))
 	_create_displayed_atlas()
-	print("[SNOW] Atlas resolution %d × %d" % [atlas_resolution, atlas_resolution])
+	if debug_print:
+		print("[SNOW] Atlas resolution %d × %d" % [atlas_resolution, atlas_resolution])
 
 ## Returns the texture the snow material should sample.
 func get_snow_display_texture() -> Texture2DRD:

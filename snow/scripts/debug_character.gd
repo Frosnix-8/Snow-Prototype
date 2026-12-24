@@ -12,6 +12,8 @@ const SNOWHIGHMULT : float = 0.2
 const SNOWMEDMULT : float = 0.5
 @onready var snow_check_ray : RayCast3D = $RayCast3D
 @onready var snow_height_ray: RayCast3D = $SnowHeightCheck
+## Print snow hits and skipped frames.
+@export var debug_print := false
 @export var no_gravity := false
 @export var have_accumulate_snow_for_some_reason_damn : bool = false
 @export var debug_visual : Viewport.DebugDraw = Viewport.DEBUG_DRAW_DISABLED
@@ -27,7 +29,8 @@ func _process(_delta: float) -> void:
 	get_viewport().debug_draw = debug_visual
 	#print("checking visual snow")
 	if Engine.get_physics_frames() != last_physics_frame:
-		print("skipped process frame due to physics frame")
+		if debug_print:
+			print("skipped process frame due to physics frame")
 		return
 		
 	if ticks_since_moved < 3: check_for_snow(dir, true)
@@ -37,7 +40,7 @@ func _physics_process(delta: float) -> void:
 	ticks += 1
 	ticks_since_moved += 1
 	#if current_tile and ticks % 2 == 0:
-		##current_tile.on_player_step(snow_check.global_position)
+		##current_tile.stamp_footstep(snow_check.global_position)
 		#print("deforming snow")
 	
 	# Add the gravity.
@@ -69,33 +72,33 @@ func _physics_process(delta: float) -> void:
 	dir = direction
 	#$RayCast3D.position = basis.inverse() * direction  + Vector3(0.0,1.5,0.0)
 	if ticks % 1 == 0 and ticks_since_moved < 3:
-			if check_for_snow(direction):
+			if check_for_snow(direction) and debug_print:
 				print("hit snow")
 
 	move_and_slide()
 	if velocity:
 		ticks_since_moved = 0
 	
-var current_tile : Snow_Tile
+var current_tile : SnowSurface
 
 func check_for_snow(direction : Vector3, visual : bool = false) -> bool:
 	var collider :Node3D= snow_check_ray.get_collider()
 	if !collider :
 		return false
 	var potential = collider
-	if potential is Snow_Tile:
+	if potential is SnowSurface:
 		#print("potential is snow!")
 		var pos :Vector3= global_position + direction * 0.3
 		var height: float = ((global_position.y - (1.0)))
 		if !have_accumulate_snow_for_some_reason_damn:
-			potential.on_player_move(pos, height , visual)
+			potential.stamp_trail(pos, height , visual)
 		else:
-			potential.on_accumulate_event(pos, 1.5, 0.5, false, false)
+			potential.add_snow(pos, 1.5, 0.5)
 		var speed : int = roundi(velocity.length())
 		if ticks % (15 - speed) == 0 and velocity and !have_accumulate_snow_for_some_reason_damn:
 			#print("STEP")
 			var pair : float = int(ticks % (30 - speed * 2) == 0) * 2 - 1
-			potential.on_player_step(pos + ($Pivot.basis * Vector3(0.3 * sign(pair), -1.0, 0.0)), height, false)
+			potential.stamp_footstep(pos + ($Pivot.basis * Vector3(0.3 * sign(pair), -1.0, 0.0)), height, false)
 	return false
 
 ##runs by itself. Check height of snow.
@@ -116,24 +119,25 @@ func check_snow_height(direction : Vector3) -> float:
 	return 1.0
 	
 func boom() -> void:
-	print("boom")
-	var snow : Snow_Tile = snow_check_ray.get_collider()
+	if debug_print:
+		print("boom")
+	var snow : SnowSurface = snow_check_ray.get_collider()
 	if !snow:
 		return
 	if !have_accumulate_snow_for_some_reason_damn:
-		snow.on_explosion(global_position, 10.0, 0.9)
+		snow.dig_crater(global_position, 10.0, 0.9)
 	else:
-		snow.on_accumulative_exposion(global_position, 10.0, 0.9)
+		snow.add_snow(global_position, 10.0, 0.9)
 
 func BFG() -> void:
 	#print("BIG FUCKKING BOOM")
-	var snow : Snow_Tile = snow_check_ray.get_collider()
+	var snow : SnowSurface = snow_check_ray.get_collider()
 	if !snow:
 		return
 	elif !have_accumulate_snow_for_some_reason_damn:
-		snow.on_explosion(global_position, 10.0, 2.0)
+		snow.dig_crater(global_position, 10.0, 2.0)
 	else:
-		snow.on_accumulate_event(global_position, 10.0, 1.0)
+		snow.add_snow(global_position, 10.0, 1.0)
 
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseMotion and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:

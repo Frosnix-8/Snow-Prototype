@@ -118,25 +118,25 @@ func _check_collision() -> void:
 	var gpu := SnowComputeManager
 	gpu._create_atlas(0.5)
 	gpu.publish_initial_atlas()
-	field.TMP_CPU_heightmap_reset(0.5)
+	field.reset_collision_heights(0.5)
 	var centre := Vector2(0.5, 0.5)
 	var pos := Vector2i(field.local_to_atlas_uv(centre) * gpu.atlas_resolution)
 	var index := pos.y * gpu.atlas_resolution + pos.x
 	SnowSurfaceManager.activate_snow_storm(0.1)
 	for phase in 3:
 		if phase == 1:
-			field.on_compression_event(field.global_position, 0.8, 3.2)
+			field.compress_by_depth(field.global_position, 0.8, 3.2)
 		if phase == 2:
 			SnowSurfaceManager.deactivate_snow_storm()
 		for tick in 6:
 			field._physics_process(1.0 / 60.0)
 			gpu._process(1.0 / 60.0)
 			await get_tree().process_frame
-		field.CPU_force_blizzard_collisions_update()
+		field.publish_collision_now()
 		var data := gpu.rd.texture_get_data(gpu.displayed_atlas_texture, 0)
 		var rendered: float = (1.0 - clampf(data.decode_half(2 * index) - gpu.snowfall_offset, 0.0, 1.0)) * field.SNOW_MAX_HEIGHT
 		var cell: Vector2i = field.cells / 2
-		var physical: float = field.snow_map_CPU[cell.y * (field.cells.x + 1) + cell.x]
+		var physical: float = field.published_heights[cell.y * (field.cells.x + 1) + cell.x]
 		print("Storm heights ", phase, " GPU ", rendered, " collision ", physical)
 		assert(absf(physical - (1.02 if phase == 0 else 0.42)) < 0.001)
 		assert(absf(rendered - physical) < 0.01)
