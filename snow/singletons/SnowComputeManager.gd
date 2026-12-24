@@ -92,6 +92,10 @@ const PHYSICS_FIELDS := 64
 const PHYSICS_RATE := 30.0
 ## Distances in metres over which consecutive settling steps move snow. Zero means neighbouring pixels.
 const PHYSICS_STRIDES: Array[float] = [0.2, 0.1, 0.05, 0.0]
+## Steps without motion after which a tile rests. Keep in sync with SLEEP_AFTER in snow-settle.glsl.
+const REST_STEPS := 8
+## Steps between two looks at which tiles rest.
+const REST_CHECK := 6
 ## How uneven a fresh rim looks. Only visual.
 const RIM_ROUGHNESS := 0.45
 
@@ -566,7 +570,25 @@ func _wake_tiles(lo: Vector2i, hi: Vector2i, bounds: Rect2i, pixels_per_metre: V
 		for x in range(lo.x >> 6, (hi.x >> 6) + 1):
 			settling[x | (y << 8) | field] = steps
 
-## Slide snow that is too steep, at a fixed rate. The atlas is never read back, so tiles settle for a fixed time.
+## Forget the tiles whose snow has come to rest, so that they no longer cost anything. [param data] is the motion buffer
+## as it was after step [param seen]. It arrives a few frames late, which only delays this.
+func _drop_resting_tiles(data: PackedByteArray, seen: int) -> void:
+	var moved := data.to_int32_array()
+	var side := atlas_resolution >> 6
+	var full := ceili(Physics.SETTLE_SECONDS * PHYSICS_RATE)
+	for key: int in settling.keys():
+		# The step of the last edit follows from the steps that remain.
+		if seen - (settle_step - full + settling[key]) <= REST_STEPS:
+			continue
+		var tile := Vector2i(key & 255, (key >> 8) & 255)
+		var last := 0
+		for y in range(maxi(tile.y - 1, 0), mini(tile.y + 2, side)):
+			for x in range(maxi(tile.x - 1, 0), mini(tile.x + 2, side)):
+				last = maxi(last, moved[y * side + x])
+		if seen - last > REST_STEPS:
+			settling.erase(key)
+
+## Slide snow that is too steep, at a fixed rate. Tiles settle until they rest, or for SETTLE_SECONDS at most.
 func _settle_snow(delta: float) -> void:
 	if settling.is_empty():
 		settle_clock = 0.0
@@ -605,6 +627,8 @@ func _settle_snow(delta: float) -> void:
 			if mode != 1:
 				rd.compute_list_add_barrier(list)
 		rd.compute_list_end()
+		if settle_step % REST_CHECK == 0:
+			rd.buffer_get_data_async(motion_buffer, _drop_resting_tiles.bind(settle_step))
 
 ## Geometric growth avoids per-frame RID churn. Upload both arrays before recording.
 func _upload_stamps(data: PackedByteArray, bins: PackedByteArray) -> void:

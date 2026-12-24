@@ -35,11 +35,37 @@ Run `snow/scenes/snow_experiment.tscn` with F6 in Snowballing using Forward+. Ar
 
 Pass the optional `displaced` share to a stamp function to change one source.
 
-- **Atlas:** `snow-stamp.glsl` records what it pressed, `snow-rim.glsl` piles it up and `snow-settle.glsl` slides it at `PHYSICS_RATE` for `SETTLE_SECONDS` after the last nearby edit. Quiet tiles sleep. The atlas is never read back.
+- **Atlas:** `snow-stamp.glsl` records what it pressed, `snow-rim.glsl` piles it up and `snow-settle.glsl` slides it at `PHYSICS_RATE`. Tiles stop as soon as their snow rests, or `SETTLE_SECONDS` after the last nearby edit. To notice rest, the manager reads the small motion buffer (one number per tile) asynchronously every `REST_CHECK` steps. The atlas itself is never read back.
 - **Collision:** `snow_chunk_batch.gd` groups touching edits into a `Cluster` and does the same on workers with the 0.25 m grid, until nothing moves.
 - **Agreement:** the two are computed separately and can differ. The test allows for it and prints the difference, usually under 0.1 m RMS and up to 0.23 m at single samples. Keep the rules equal on both sides.
 
 Run `snow/scenes/snow_physics_test.tscn` in a window. `-- part=checks`, `sources`, `cost` or `pictures out=/tmp` runs one part. `sources` covers every row above at its real size.
+
+`SnowSurfaceManager.set_physical(enabled)` switches while the game runs, for comparisons. Every peer needs the same value, so leave it alone in a real match. In Snowballing, `tests/snow_practice.tscn` uses it to compare both kinds of snow during a bot match.
+
+### Compared with the previous snow
+
+One metre of snow, atlas heights, addon commit 96002ce against physical snow:
+
+| Edit | Highest point | Snow lost |
+| --- | --- | --- |
+| Snowball crater | 1.00 m, now 1.16 m | 2.03 m³, now 1.58 m³ |
+| Snowcannon crater | 1.00 m, now 1.44 m | 35.3 m³, now 24.7 m³ |
+| Diggerball trench | 1.00 m, now 1.17 m | 12.8 m³, now 9.8 m³ |
+| Wall 0.5 m wide between two trenches | 1.00 m, now 1.12 m beside the trenches and 0.91 m on the wall | 11.7 m³, now 9.2 m³ |
+| Footprints 0.7 m wide, pressed to the ground | 1.00 m, now 1.07 m | 0.51 m³, now 0.36 m³ |
+
+Snow slides back into narrow, deep holes. The footprints above end 0.66 m above the ground instead of on it.
+
+Cost in a match with five bots and an extra ball every 0.7 s (Apple M5 Pro, 1920×1204, December 2026), as median and 95th percentile:
+
+| ms | Previous | Physical |
+| --- | --- | --- |
+| Frame | 3.56, 6.38 | 3.76, 6.51 |
+| Snow on the GPU | 0.04, 0.09 | 0.05, 0.15 |
+| Snow on the main thread | 0.03, 0.63 | 0.04, 0.77 |
+
+Medians of equal rounds differed by up to 0.33 ms per frame, more than physical snow adds. `part=cost` reports several times more GPU time than a match, probably because the GPU clocks down when it has little to draw. Use it to compare versions of the snow, not to predict frame times.
 
 ## Setup
 

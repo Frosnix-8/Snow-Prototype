@@ -43,7 +43,7 @@ const NARROW_POINTS := 4
 const FLOW := 0.125
 ## Share of the sliding snow that survives the slide.
 const SLIDE_KEEP := 0.85
-## Seconds that the atlas keeps settling after the last edit nearby. The collision stops by itself.
+## Longest time in seconds that the atlas settles after the last edit nearby. It stops earlier where nothing moves.
 const SETTLE_SECONDS := 3.0
 
 ## True when the project uses physical snow. Read once by each user at startup.

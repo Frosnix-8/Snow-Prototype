@@ -179,6 +179,8 @@ func has_pending_edits() -> bool:
 ## Route each ordered edit to each overlapping chunk, including shared edges.
 func _start_chunk_workers() -> void:
 	_queue_snowfall()
+	if not physical:
+		loose_cells.clear()
 	if queued_edits.is_empty() and loose_cells.is_empty():
 		return
 	batch = Batch.new()

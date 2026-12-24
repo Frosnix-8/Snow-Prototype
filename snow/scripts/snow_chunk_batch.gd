@@ -138,6 +138,8 @@ func run(index: int) -> void:
 
 ## A group of neighbouring chunks that one worker edits as a single grid, so that snow can cross their borders.
 ## Only used by physical snow. See snow_physics.gd for the rules.
+## A large landing covers more than ten thousand cells, so the loops over areas read [member heights] directly. Calls
+## of [method _height] and dictionaries would double their time.
 ## Heights and lengths are in grid cells here, which leaves slopes unchanged.
 class Cluster:
 	const Physics = preload("snow_physics.gd")
@@ -176,7 +178,11 @@ class Cluster:
 	## Height before any of this batch's snowfall. The real height is this plus [member fallen], up to the ceiling.
 	var heights := PackedFloat32Array()
 	var fallen := 0.0
-	var touched: Dictionary[int, bool] = {}
+	## Which cells changed, as one byte per cell of the window, and the rectangle around them.
+	var touched := PackedByteArray()
+	var touched_area: Rect2i
+	## Heights along one line through a cell. Kept to save an allocation per cell.
+	var line := PackedFloat32Array()
 
 	## Apply the events in order, let the snow settle, then hand the result back to the chunks.
 	func run() -> void:
@@ -199,7 +205,7 @@ class Cluster:
 
 	func _set_height(i: int, height: float) -> void:
 		heights[i] = height - fallen
-		touched[i] = true
+		touched[i] = 1
 
 	## Copy the chunks into one grid.
 	func _open() -> void:
@@ -210,6 +216,7 @@ class Cluster:
 		window = window.grow(PAD)
 		heights.resize(window.size.x * window.size.y)
 		heights.fill(NAN)
+		touched.resize(heights.size())
 		for chunk: Chunk in chunks.values():
 			var samples := chunk.collision_heights()
 			var part := chunk.interior
@@ -245,20 +252,22 @@ class Cluster:
 		for chunk: Chunk in chunks.values():
 			if fallen > 0.0:
 				chunk.snow(fallen)
-		for i in touched:
-			var cell := _cell(i)
-			var height := _height(i)
-			var last := cell / chunk_cells
-			var first := (cell - Vector2i.ONE).max(Vector2i.ZERO) / chunk_cells
-			for z in range(first.y, last.y + 1):
-				for x in range(first.x, last.x + 1):
-					var chunk: Chunk = chunks.get(Vector2i(x, z))
-					if chunk and chunk.interior.has_point(cell):
-						chunk.edits[(cell.y - chunk.origin.y) * chunk.size.x + cell.x - chunk.origin.x] = height - chunk.snowfall
+		for chunk: Chunk in chunks.values():
+			var part := chunk.interior.intersection(touched_area)
+			for z in range(part.position.y, part.end.y):
+				var from := (z - window.position.y) * window.size.x - window.position.x
+				var to := (z - chunk.origin.y) * chunk.size.x - chunk.origin.x
+				for x in range(part.position.x, part.end.x):
+					if touched[from + x]:
+						chunk.edits[to + x] = minf(heights[from + x] + fallen, ceiling) - chunk.snowfall
 						chunk.changed = true
 						chunk.refillable = true
 		heights.clear()
 		touched.clear()
+
+	## Remember that cells of [param area] may have changed.
+	func _touch(area: Rect2i) -> void:
+		touched_area = touched_area.merge(area) if touched_area.has_area() else area
 
 	## Editable cells within [param reach] of a point.
 	func _around(center: Vector2, reach: float) -> Rect2i:
@@ -270,6 +279,7 @@ class Cluster:
 	func _add(event: Vector4) -> void:
 		var center := Vector2(event.x, event.y)
 		var area := _around(center, event.z)
+		_touch(area)
 		for z in range(area.position.y, area.end.y):
 			for x in range(area.position.x, area.end.x):
 				var cell := Vector2i(x, z)
@@ -283,17 +293,28 @@ class Cluster:
 	## Queue the cells of an area that might slide. Everything flatter than the weakest wall can hold is left out, so the
 	## smooth bowl of a large crater costs nothing to settle.
 	func _loosen(area: Rect2i) -> void:
+		var width := window.size.x
+		var straight := Physics.NARROW_SLOPE
+		var diagonal := Physics.NARROW_SLOPE * sqrt(2.0)
 		for z in range(area.position.y, area.end.y):
+			var row := (z - window.position.y) * width - window.position.x
 			for x in range(area.position.x, area.end.x):
-				var cell := Vector2i(x, z)
-				var i := _index(cell)
-				var height := _height(i)
-				for n in range(0, 8, 2):
-					var step := NEIGHBOURS[n]
-					var drop := absf(height - _height(i + step.y * window.size.x + step.x))
-					if drop > Physics.NARROW_SLOPE * (1.0 if n < 4 else sqrt(2.0)):
-						loose[cell] = true
-						loose[cell + step] = true
+				var i := row + x
+				var height := heights[i]
+				# The ceiling only makes drops smaller, so most cells need no closer look. NAN fails every comparison.
+				if (absf(height - heights[i + 1]) > straight or absf(height - heights[i + width]) > straight
+						or absf(height - heights[i + width + 1]) > diagonal or absf(height - heights[i - width + 1]) > diagonal):
+					_loosen_cell(Vector2i(x, z), i)
+
+	## Queue the pairs of a cell and its neighbours that are steep enough to slide.
+	func _loosen_cell(cell: Vector2i, i: int) -> void:
+		var height := _height(i)
+		for n in range(0, 8, 2):
+			var step := NEIGHBOURS[n]
+			var drop := absf(height - _height(i + step.y * window.size.x + step.x))
+			if drop > Physics.NARROW_SLOPE * (1.0 if n < 4 else sqrt(2.0)):
+				loose[cell] = true
+				loose[cell + step] = true
 
 	## Lower the snow, then pile a share of it up outside, sector by sector.
 	func _press(event: Vector4, share: float) -> void:
@@ -307,43 +328,51 @@ class Cluster:
 		removed.resize(sectors)
 		edges.resize(sectors)
 		var total := 0.0
-		var contact: Dictionary[int, bool] = {}
+		var contact := PackedByteArray()
+		contact.resize(heights.size())
 		var area := _around(center, reach + 1.0)
 		for z in range(area.position.y, area.end.y):
+			var row := (z - window.position.y) * window.size.x - window.position.x
+			var dz := z - center.y
 			for x in range(area.position.x, area.end.x):
-				var cell := Vector2i(x, z)
-				var offset := Vector2(cell) - center
-				var distance := offset.length()
-				var i := _index(cell)
-				var old := _height(i)
-				if is_nan(old):
+				var i := row + x
+				var dx := x - center.x
+				var distance := sqrt(dx * dx + dz * dz)
+				if distance >= reach or is_nan(heights[i]):
 					continue
-				if distance >= reach:
-					continue
+				var old := minf(heights[i] + fallen, ceiling)
 				var floor_height := maxf(0.0, ceiling - strength * smoothstep(0.0, 1.0, 1.0 - distance / reach))
 				if old < floor_height - 0.001:
 					continue
-				contact[i] = true
-				var sector := int(fposmod(offset.angle() / TAU, 1.0) * sectors) % sectors
-				edges[sector] = maxf(edges[sector], distance)
+				contact[i] = 1
+				var sector := 0 if sectors == 1 else int(fposmod(atan2(dz, dx) / TAU, 1.0) * sectors) % sectors
+				if distance > edges[sector]:
+					edges[sector] = distance
 				if old > floor_height:
-					_set_height(i, floor_height)
+					heights[i] = floor_height - fallen
+					touched[i] = 1
 					removed[sector] += old - floor_height
 					total += old - floor_height
 		if total <= 0.0:
 			return
+		_touch(area)
 		if share <= 0.0:
 			_loosen(area)
 			return
 		var piles := PackedInt32Array()
 		var weights := PackedFloat32Array()
 		var sum := 0.0
-		area = _around(center, reach + Physics.rim_width(reach / cells_per_metre) * cells_per_metre)
+		var outside := reach + Physics.rim_width(reach / cells_per_metre) * cells_per_metre
+		area = _around(center, outside)
+		_touch(area)
 		for z in range(area.position.y, area.end.y):
+			var row := (z - window.position.y) * window.size.x - window.position.x
 			for x in range(area.position.x, area.end.x):
+				var i := row + x
+				if contact[i] or is_nan(heights[i]):
+					continue
 				var offset := Vector2(x, z) - center
-				var i := _index(Vector2i(x, z))
-				if contact.has(i) or is_nan(heights[i]):
+				if offset.length() >= outside:
 					continue
 				# Blend the two nearest sectors, or rims would show their borders.
 				var turn := fposmod(offset.angle() / TAU, 1.0) * sectors - 0.5
@@ -378,6 +407,7 @@ class Cluster:
 		var height := _height(i)
 		var reach := maxi(1, roundi(Physics.NARROW_REACH * cells_per_metre))
 		var points := mini(Physics.NARROW_POINTS, PAD / reach)
+		line.resize(points * 2 + 1)
 		var ridge := 0.0
 		for n in range(0, 8, 2):
 			var step := NEIGHBOURS[n]
@@ -386,7 +416,10 @@ class Cluster:
 			var top := height
 			for k in range(-points, points + 1):
 				# NAN never compares greater, so walls and other clusters count as level ground.
-				var other := _height(i + jump * k)
+				var other := heights[i + jump * k] + fallen
+				if other > ceiling:
+					other = ceiling
+				line[k + points] = other
 				if other > top:
 					top = other
 					crest = k
@@ -396,7 +429,7 @@ class Cluster:
 			for k in range(-points, points + 1):
 				if k == crest:
 					continue
-				var slope := (top - _height(i + jump * k)) / (length * absi(k - crest))
+				var slope := (top - line[k + points]) / (length * absi(k - crest))
 				if k < crest and slope > before:
 					before = slope
 				elif k > crest and slope > after:
@@ -419,6 +452,8 @@ class Cluster:
 		for step in NEIGHBOURS:
 			jumps.append(step.y * window.size.x + step.x)
 		var budget := BUDGET
+		var lowest := window.end
+		var highest := window.position
 		for round in STEPS:
 			var moves: Dictionary[int, float] = {}
 			for i in front:
@@ -432,13 +467,14 @@ class Cluster:
 				var limit := -1.0
 				for n in 8:
 					var j := i + jumps[n]
-					var other := _height(j)
+					var other := heights[j] + fallen
 					if is_nan(other):
 						# The neighbouring chunk joins the next batch.
 						if bounds.has_point(_cell(j)):
 							later[i] = true
 						continue
 					var length := 1.0 if n < 4 else sqrt(2.0)
+					# Snow over the ceiling is not there. It can only make this neighbour higher than the cell.
 					if height - other <= Physics.NARROW_SLOPE * length:
 						continue
 					if limit < 0.0:
@@ -449,12 +485,17 @@ class Cluster:
 						moves[j] = moves.get(j, 0.0) + Physics.FLOW * excess * Physics.SLIDE_KEEP
 			front = {}
 			for i in moves:
+				var moved := _cell(i)
+				lowest = lowest.min(moved)
+				highest = highest.max(moved)
 				_set_height(i, clampf(_height(i) + moves[i], 0.0, ceiling))
 				front[i] = true
 				for jump in jumps:
 					front[i + jump] = true
 			if front.is_empty():
 				break
+		if lowest <= highest:
+			_touch(Rect2i(lowest, highest - lowest + Vector2i.ONE))
 		later.merge(front)
 		for i in later:
 			var cell := _cell(i)

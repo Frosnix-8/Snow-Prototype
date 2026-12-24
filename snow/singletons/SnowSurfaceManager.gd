@@ -4,6 +4,8 @@ extends Node
 ## Reset heights run from 0 (bare ground) to 1 (full snow). The atlas and the surfaces store the complement,
 ## called compression.
 
+const Physics := preload("../scripts/snow_physics.gd")
+
 ## Emitted when a map has finished placing its snow.
 signal all_tiles_ready
 ## Every surface in play. A surface adds itself when ready and leaves with the tree.
@@ -30,6 +32,16 @@ func register_surface(surface: SnowSurface) -> void:
 ## Remove a surface from [member surfaces].
 func unregister_surface(surface: SnowSurface) -> void:
 	surfaces.erase(surface)
+
+## Turn physical snow on or off while the game runs, to compare both. Surfaces added later follow. The project file
+## keeps its value.
+func set_physical(enabled: bool) -> void:
+	ProjectSettings.set_setting(Physics.SETTING, enabled)
+	# Headless runs have no GPU.
+	SnowComputeManager.physical = enabled and SnowComputeManager.rd != null
+	SnowComputeManager.settling.clear()
+	for surface in surfaces:
+		surface.physical = enabled
 
 ## Discard every edit and level all snow at [param height], from 0 (bare ground) to 1 (full snow).
 func reset_all_snow(height: float = 1.0) -> void:

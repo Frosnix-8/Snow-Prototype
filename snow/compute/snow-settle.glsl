@@ -30,8 +30,10 @@ layout(binding = 5, std430) restrict buffer Motion { int moved[]; };
 // from either end of the pair. Pass 1 skips all other groups.
 layout(binding = 6, std430) restrict buffer Steep { uint steep[]; };
 shared uint found;
-// How strong the snow is in every 2x2 block of a group. It hardly changes within five centimetres.
-shared float strengths[16];
+// Heights of the group, and for every 2x2 block whether its snow might slide and how narrow it is, in thousandths.
+shared float heights[64];
+shared uint loose[16];
+shared uint ridges[16];
 
 layout(push_constant) uniform Params {
 	float offset;
@@ -88,45 +90,41 @@ float steepest(vec4 heights, vec4 places, float top, float crest, bvec4 side) {
 	return max(max(slopes.x, slopes.y), max(slopes.z, slopes.w));
 }
 
-// Slope this snow can hold, from 0 (narrow wall) to 1 (broad bank).
+// How narrow the snow at a pixel is along one axis: the gentler of the slopes on both sides of the crest.
 // The four points on each side are vectors, because indexing an array with a variable is slow on some GPUs.
-float strength_at(ivec2 p, float height, Field field) {
+float ridge_along(int axis, ivec2 p, float height, Field field) {
 	const vec4 AFTER = vec4(1.0, 2.0, 3.0, 4.0);
-	float ridge = 0.0;
-	for (int a = 0; a < 4; ++a) {
-		vec2 along = vec2(AXES[a]) * params.narrow_reach;
-		float spacing = length(along);
-		along *= field.scale.xy;
-		vec4 after, before;
-		after.x = sample_at(p, along, 1.0, field);
-		after.y = sample_at(p, along, 2.0, field);
-		after.z = sample_at(p, along, 3.0, field);
-		after.w = sample_at(p, along, 4.0, field);
-		before.x = sample_at(p, along, -1.0, field);
-		before.y = sample_at(p, along, -2.0, field);
-		before.z = sample_at(p, along, -3.0, field);
-		before.w = sample_at(p, along, -4.0, field);
-		float top = height;
-		top = max(top, max(max(after.x, after.y), max(after.z, after.w)));
-		top = max(top, max(max(before.x, before.y), max(before.z, before.w)));
-		// Place of the crest on the line. The nearest one wins a tie.
-		float crest = 0.0;
-		if (top > height) {
-			vec4 a_places = mix(vec4(9.0), AFTER, equal(after, vec4(top)));
-			vec4 b_places = mix(vec4(9.0), AFTER, equal(before, vec4(top)));
-			float a_near = min(min(a_places.x, a_places.y), min(a_places.z, a_places.w));
-			float b_near = min(min(b_places.x, b_places.y), min(b_places.z, b_places.w));
-			crest = a_near <= b_near ? a_near : -b_near;
-		}
-		float own = (top - height) / max(abs(crest), 1.0);
-		vec2 slopes = vec2(crest > 0.0 ? own : 0.0, crest < 0.0 ? own : 0.0);
-		slopes.x = max(slopes.x, max(steepest(after, AFTER, top, crest, lessThan(AFTER, vec4(crest))),
-				steepest(before, -AFTER, top, crest, lessThan(-AFTER, vec4(crest)))));
-		slopes.y = max(slopes.y, max(steepest(after, AFTER, top, crest, greaterThan(AFTER, vec4(crest))),
-				steepest(before, -AFTER, top, crest, greaterThan(-AFTER, vec4(crest)))));
-		ridge = max(ridge, min(slopes.x, slopes.y) / spacing);
+	vec2 along = vec2(AXES[axis]) * params.narrow_reach;
+	float spacing = length(along);
+	along *= field.scale.xy;
+	vec4 after, before;
+	after.x = sample_at(p, along, 1.0, field);
+	after.y = sample_at(p, along, 2.0, field);
+	after.z = sample_at(p, along, 3.0, field);
+	after.w = sample_at(p, along, 4.0, field);
+	before.x = sample_at(p, along, -1.0, field);
+	before.y = sample_at(p, along, -2.0, field);
+	before.z = sample_at(p, along, -3.0, field);
+	before.w = sample_at(p, along, -4.0, field);
+	float top = height;
+	top = max(top, max(max(after.x, after.y), max(after.z, after.w)));
+	top = max(top, max(max(before.x, before.y), max(before.z, before.w)));
+	// Place of the crest on the line. The nearest one wins a tie.
+	float crest = 0.0;
+	if (top > height) {
+		vec4 a_places = mix(vec4(9.0), AFTER, equal(after, vec4(top)));
+		vec4 b_places = mix(vec4(9.0), AFTER, equal(before, vec4(top)));
+		float a_near = min(min(a_places.x, a_places.y), min(a_places.z, a_places.w));
+		float b_near = min(min(b_places.x, b_places.y), min(b_places.z, b_places.w));
+		crest = a_near <= b_near ? a_near : -b_near;
 	}
-	return 1.0 - smoothstep(params.narrow_start, params.narrow_full, ridge);
+	float own = (top - height) / max(abs(crest), 1.0);
+	vec2 slopes = vec2(crest > 0.0 ? own : 0.0, crest < 0.0 ? own : 0.0);
+	slopes.x = max(slopes.x, max(steepest(after, AFTER, top, crest, lessThan(AFTER, vec4(crest))),
+			steepest(before, -AFTER, top, crest, lessThan(-AFTER, vec4(crest)))));
+	slopes.y = max(slopes.y, max(steepest(after, AFTER, top, crest, greaterThan(AFTER, vec4(crest))),
+			steepest(before, -AFTER, top, crest, greaterThan(-AFTER, vec4(crest)))));
+	return min(slopes.x, slopes.y) / spacing;
 }
 
 // True while the tile was edited recently or snow moved in it or beside it.
@@ -154,34 +152,46 @@ void main() {
 	uint group = gl_WorkGroupID.z * 64u + gl_WorkGroupID.y * 8u + gl_WorkGroupID.x;
 	if (params.mode == 0.0) {
 		// Reading all neighbors of all pixels costs more than everything else together. One pixel per 2x2 block
-		// examines them for its block. It takes turns with the other three, once per round of strides.
-		ivec2 corner = ivec2(gl_LocalInvocationID.xy);
-		int block = (corner.y >> 1) * 4 + (corner.x >> 1);
-		int turn = (int(params.step) >> 2) & 3;
-		if (gl_LocalInvocationIndex == 0u) atomicExchange(found, 0u);
-		barrier();
+		// is examined for its block. It takes turns with the other three, once per round of strides.
+		// All 64 threads share that work, or most would wait: two neighbors or one axis each, for one of 16 blocks.
+		uint thread = gl_LocalInvocationIndex;
+		if (thread < 16u) {
+			loose[thread] = 0u;
+			ridges[thread] = 0u;
+		}
+		if (thread == 0u) found = 0u;
 		float height = height_at(pixel);
-		if ((corner.y & 1) * 2 + (corner.x & 1) == turn) {
-			float strength = 1.0;
-			if (inside(pixel, field.rect)) {
-				ivec2 stride = stride_of(field);
-				for (int n = 0; n < 8; ++n) {
-					ivec2 off = offset_of(n, stride);
-					if (!inside(pixel + off, field.rect)) continue;
-					float drop = height - height_at(pixel + off);
-					if (abs(drop) <= params.narrow_slope * length(vec2(off) / field.scale.xy)) continue;
-					atomicOr(found, 1u);
-					// Only snow with a steep drop to a neighbor can slide, so only that needs its strength measured.
-					if (drop < 0.0) continue;
-					strength = strength_at(pixel, height, field);
-					break;
-				}
+		heights[thread] = height;
+		barrier();
+		int block = int(thread & 15u);
+		int part = int(thread >> 4u);
+		int turn = (int(params.step) >> 2) & 3;
+		ivec2 corner = ivec2(block & 3, block >> 2) * 2 + ivec2(turn & 1, turn >> 1);
+		ivec2 examined = pixel - ivec2(gl_LocalInvocationID.xy) + corner;
+		float level = heights[corner.y * 8 + corner.x];
+		bool valid = inside(examined, field.rect);
+		if (valid) {
+			ivec2 stride = stride_of(field);
+			for (int n = part * 2; n < part * 2 + 2; ++n) {
+				ivec2 off = offset_of(n, stride);
+				if (!inside(examined + off, field.rect)) continue;
+				float drop = level - height_at(examined + off);
+				if (abs(drop) <= params.narrow_slope * length(vec2(off) / field.scale.xy)) continue;
+				atomicOr(found, 1u);
+				// Only snow with a steep drop to a neighbor can slide, so only that needs its strength measured.
+				if (drop > 0.0) atomicOr(loose[block], 1u);
 			}
-			strengths[block] = strength;
 		}
 		barrier();
-		if (gl_LocalInvocationIndex == 0u) steep[group] = atomicOr(found, 0u);
-		copies[index] = (uint(height / params.full_height * 1048575.0 + 0.5) << 12) | uint(strengths[block] * 4095.0 + 0.5);
+		if (valid && loose[block] != 0u)
+			atomicMax(ridges[block], uint(ridge_along(part, examined, level, field) * 1000.0));
+		barrier();
+		if (thread == 0u) steep[group] = found;
+		// Slope the snow can hold, from 0 (narrow wall) to 1 (broad bank).
+		uvec2 own_block = gl_LocalInvocationID.xy >> 1u;
+		float ridge = float(ridges[own_block.y * 4u + own_block.x]) / 1000.0;
+		float strength = 1.0 - smoothstep(params.narrow_start, params.narrow_full, ridge);
+		copies[index] = (uint(height / params.full_height * 1048575.0 + 0.5) << 12) | uint(strength * 4095.0 + 0.5);
 		return;
 	}
 	if (steep[group] == 0u || !inside(pixel, field.rect)) return;
