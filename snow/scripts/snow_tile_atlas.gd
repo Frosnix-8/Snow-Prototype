@@ -622,9 +622,9 @@ func dig_crater(world_position: Vector3, diameter: float, depth: float, depth_is
 			continue
 		var tile_depth := depth * (1.0 if tile == self else 1.12)
 		if depth_is_height:
-			tile.compress_to_height(world_position, tile_depth, diameter, StampMode.BOTH, true, true)
+			tile.compress_to_height(world_position, tile_depth, diameter, StampMode.BOTH, 0.0, true, true)
 		else:
-			tile.compress_by_depth(world_position, tile_depth, diameter, StampMode.BOTH, true, true)
+			tile.compress_by_depth(world_position, tile_depth, diameter, StampMode.BOTH, 0.0, true, true)
 
 ## Raise snow for one physics tick. All tiles share one atlas, so only the collision fans out across the footprint.
 func add_snow(world_position: Vector3, diameter: float, rate := 0.005, visual_only := false, skip_relay := false) -> void:
@@ -641,11 +641,11 @@ func add_snow(world_position: Vector3, diameter: float, rate := 0.005, visual_on
 					amount * SNOW_MAX_HEIGHT / CPU_HEIGHTMAP_SCALE, world_position, true, true)
 
 ## Press snow down to a world-space height. [param keep_to_tile] stops the stamp from reaching neighbouring tiles.
-func compress_to_height(world_position: Vector3, height: float, diameter: float, mode := StampMode.BOTH, keep_to_tile := false, skip_relay := false) -> void:
-	compress_by_depth(world_position, _depth_at_height(world_position, height) * 1.1, diameter, mode, keep_to_tile, skip_relay)
+func compress_to_height(world_position: Vector3, height: float, diameter: float, mode := StampMode.BOTH, _displaced := 0.0, keep_to_tile := false, skip_relay := false) -> void:
+	compress_by_depth(world_position, _depth_at_height(world_position, height) * 1.1, diameter, mode, 0.0, keep_to_tile, skip_relay)
 
 ## Press snow down to a normalized depth. [param keep_to_tile] stops the stamp from reaching neighbouring tiles.
-func compress_by_depth(world_position: Vector3, depth: float, diameter: float, mode := StampMode.BOTH, keep_to_tile := false, skip_relay := false) -> void:
+func compress_by_depth(world_position: Vector3, depth: float, diameter: float, mode := StampMode.BOTH, _displaced := 0.0, keep_to_tile := false, skip_relay := false) -> void:
 	var local_uv := world_to_surface_uv(world_position)
 	if not skip_relay:
 		Snowsurfacenetworkmanager.queue_event(self, Relay.SnowEvent.COMPRESSION, world_position, depth, diameter)

@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://be8gn5ewwc8fi"
+path="res://.godot/imported/snow-rim.glsl-ab2154f2e5d551b0c7747a36c142343c.res"
+
+[deps]
+
+source_file="res://addons/dynamic-interactible-snow/snow/compute/snow-rim.glsl"
+dest_files=["res://.godot/imported/snow-rim.glsl-ab2154f2e5d551b0c7747a36c142343c.res"]
+
+[params]
+

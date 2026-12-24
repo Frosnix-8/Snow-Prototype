@@ -15,6 +15,32 @@ Game code uses the functions declared in `scripts/snow_surface.gd`, which also d
 
 Run `snow/scenes/snow_experiment.tscn` with F6 in Snowballing using Forward+. Arrow keys move the camera. Hold left click to compress or right click to refill. The field starts with a depression near the raised rectangular patch. The demo's _ready makes the depressions and _physics_process raycasts on layer 8.
 
+## Physical snow
+
+`snow/physical_snow` (on by default, read at startup) decides whether snow moves after an edit. Off gives the previous behavior. All tuning values are in `scripts/snow_physics.gd`, shared by the atlas and the collision.
+
+1. An edit presses the snow, as before.
+2. A share of the removed snow piles up in a rim around the edit. The rest is packed for good, so every edit that digs still loses volume. The rim takes `RIM_WIDTH` of the edit's radius and stays between `RIM_MIN_WIDTH` and `RIM_MAX_WIDTH`.
+3. Snow steeper than `STABLE_SLOPE` slides, and `SLIDE_KEEP` of it survives. Narrow walls only hold `NARROW_SLOPE`, so they crumble. A wall is narrow when the ground falls away steeply on both sides of its crest within one metre.
+
+| Source | Share piled up | Result on 1 m of snow |
+| --- | --- | --- |
+| Footprints, walking and crouched trails, kicks, ragdolls | `DISPLACED_SHARE` 0.45 | Low rims up to 0.1 m |
+| Diggerball trench | 0.45 | Bare ground with 0.2 m banks |
+| Ball craters and hard landings (`dig_crater`) | `CRATER_SHARE` 0.3 | Rims of 0.2 m (Snowball) to 0.4 m (Birdball, Snowcannon), 0.55 m for the hardest landing |
+| Blizzardball crater | 0.3 | Digs at most to 1 m above the ground, so only deeper snow gets a crater |
+| Scoop | 0 | No rim, because the player takes the snow. Steep edges still slide |
+| Stormball, Blizzardball cloud | Adds snow | Mounds, which slide where they are too steep |
+| Blizzard weather, wind drifts | None | Even rise. Drifts only settle where an edit touches them |
+
+Pass the optional `displaced` share to a stamp function to change one source.
+
+- **Atlas:** `snow-stamp.glsl` records what it pressed, `snow-rim.glsl` piles it up and `snow-settle.glsl` slides it at `PHYSICS_RATE` for `SETTLE_SECONDS` after the last nearby edit. Quiet tiles sleep. The atlas is never read back.
+- **Collision:** `snow_chunk_batch.gd` groups touching edits into a `Cluster` and does the same on workers with the 0.25 m grid, until nothing moves.
+- **Agreement:** the two are computed separately and can differ. The test allows for it and prints the difference, usually under 0.1 m RMS and up to 0.23 m at single samples. Keep the rules equal on both sides.
+
+Run `snow/scenes/snow_physics_test.tscn` in a window. `-- part=checks`, `sources`, `cost` or `pictures out=/tmp` runs one part. `sources` covers every row above at its real size.
+
 ## Setup
 
 Set the integer project setting `snow/atlas_resolution` to 2048 (default) or 4096 before launch. The setting controls both dimensions of the shared R32F target and seven-level R8 display. A full-size noise image is allocated only when generate_noise_map is called. At 4K the target and display require about 85.3 MiB together, plus 64 MiB if noise is requested. At 2K the pair takes about 21.3 MiB.

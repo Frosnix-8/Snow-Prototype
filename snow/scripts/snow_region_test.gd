@@ -11,6 +11,8 @@ func _ready() -> void:
 		return
 	var gpu := SnowComputeManager
 	gpu.set_process(false)
+	# Exact results of plain stamps. snow_physics_test covers physical snow.
+	gpu.physical = false
 	var side := gpu.atlas_resolution
 	var bytes := 0
 	for mip in gpu.MIP_LEVELS:
@@ -113,6 +115,7 @@ func _check_offset() -> void:
 ## Compare a published heightmap sample and the decoded display across a live storm.
 func _check_collision() -> void:
 	var field = preload("../scenes/unified_snow.tscn").instantiate()
+	field.physical = false
 	add_child(field)
 	field.set_physics_process(false)
 	var gpu := SnowComputeManager

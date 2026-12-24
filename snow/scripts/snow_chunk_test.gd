@@ -6,6 +6,8 @@ extends Node3D
 ## Compare identical storm and footprint streams across both scheduling modes.
 func _ready() -> void:
 	var field = preload("../scenes/unified_snow.tscn").instantiate()
+	# Exact heights and schedules of plain stamps. snow_physics_test covers physical snow.
+	field.physical = false
 	add_child(field)
 	field.set_physics_process(false)
 	await get_tree().physics_frame
@@ -113,6 +115,7 @@ func _ready() -> void:
 
 	# Non-square, partial final chunks, pinned edges and a shared interior corner.
 	var snippet = preload("../scenes/unified_snow.tscn").instantiate()
+	snippet.physical = false
 	snippet.metres = Vector2(6, 10)
 	snippet.chunk_cells = 16
 	snippet.snap_border = true

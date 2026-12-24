@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://cnncyldjuwcsm"
+path="res://.godot/imported/snow-settle.glsl-3f46c7946b703e10d3447d49cf981562.res"
+
+[deps]
+
+source_file="res://addons/dynamic-interactible-snow/snow/compute/snow-settle.glsl"
+dest_files=["res://.godot/imported/snow-settle.glsl-3f46c7946b703e10d3447d49cf981562.res"]
+
+[params]
+

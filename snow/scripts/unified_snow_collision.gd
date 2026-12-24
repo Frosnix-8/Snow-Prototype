@@ -23,6 +23,11 @@ var chunks: Dictionary[Vector2i, Batch.Chunk] = {}
 ## Edits waiting for a worker batch, in order. A stamp is [code]{stamp: Vector4, bounds: Rect2i}[/code] in grid
 ## cells and snowfall is [code]{snowfall: float}[/code].
 var queued_edits: Array[Dictionary] = []
+## Displace and settle snow instead of only pressing it. Set by the snow/physical_snow project setting.
+var physical := Physics.is_enabled()
+## Cells that may still slide. They keep batches coming until the snow rests. The keys are the chunks that a group
+## of cells needs, as an inclusive first and last chunk. See [member Batch.Cluster.leftover].
+var loose_cells: Dictionary[Rect2i, Dictionary] = {}
 ## Chunks currently being evaluated.
 var batch: Batch
 ## WorkerThreadPool handle, or -1 when no group is running.
@@ -110,6 +115,7 @@ func _reset_surface(value: float, samples: PackedFloat32Array) -> void:
 	_finish_chunk_workers(false)
 	_published_cache = PackedFloat32Array()
 	queued_edits.clear()
+	loose_cells.clear()
 	last_upload.clear()
 	upload_turn = 0
 	pending_shapes.clear()
@@ -136,8 +142,9 @@ func _reset_surface(value: float, samples: PackedFloat32Array) -> void:
 #region 1. Queue edits
 
 ## Queue one circular edit in 0–1 field coordinates, matching the profile of the atlas stamp.
+## [param displaced] is the share of the removed snow that piles up around the stamp, for physical snow.
 ## Returns the touched sample bounds. A negative size means nothing was queued.
-func queue_collision_stamp(local_uv: Vector2, diameter: float, depth: float, add := false) -> Rect2i:
+func queue_collision_stamp(local_uv: Vector2, diameter: float, depth: float, add := false, displaced := 0.0) -> Rect2i:
 	var empty := Rect2i(0, 0, -1, -1)
 	if allocation_failed or no_collision or diameter <= 0 or depth <= 0:
 		return empty
@@ -152,7 +159,7 @@ func queue_collision_stamp(local_uv: Vector2, diameter: float, depth: float, add
 	var bounds := Rect2i(first, last - first)
 	# The sign of the last component tells the worker whether to add or compress.
 	var stamp := Vector4(center.x, center.y, reach, -depth if add else depth)
-	queued_edits.append({&"stamp": stamp, &"bounds": bounds})
+	queued_edits.append({&"stamp": stamp, &"bounds": bounds, &"displaced": displaced})
 	return bounds
 
 ## Queue the snowfall collected so far, keeping it in order with the stamps around it.
@@ -172,10 +179,13 @@ func has_pending_edits() -> bool:
 ## Route each ordered edit to each overlapping chunk, including shared edges.
 func _start_chunk_workers() -> void:
 	_queue_snowfall()
-	if queued_edits.is_empty():
+	if queued_edits.is_empty() and loose_cells.is_empty():
 		return
 	batch = Batch.new()
 	submitted = queued_edits.size()
+	if physical:
+		_start_cluster_workers()
+		return
 	var inputs: Dictionary[Vector2i, Batch.Chunk] = {}
 	# Fold snowfall only until a chunk receives its first stamp. From then
 	# on, the worker must see every refill in order between stamps.
@@ -214,6 +224,88 @@ func _start_chunk_workers() -> void:
 			batch.run(i)
 		_finish_chunk_workers()
 
+## Physical snow crosses chunk borders. Chunks reached by the same stamp or slide form a cluster, and each cluster
+## goes to one worker.
+func _start_cluster_workers() -> void:
+	# Group the chunks first. Each entry of areas is the chunk rectangle of a stamp or a loose cell.
+	var parents: Dictionary[Vector2i, Vector2i] = {}
+	var stamp_chunks: Dictionary[int, Vector2i] = {}
+	var field := Rect2i(Vector2i.ZERO, cells + Vector2i.ONE)
+	for i in submitted:
+		var edit := queued_edits[i]
+		if edit.has(&"snowfall"):
+			continue
+		var stamp: Vector4 = edit.stamp
+		var reach := stamp.z + Physics.rim_width(stamp.z * spacing) / spacing + Batch.Cluster.PAD
+		var first := Vector2i((Vector2(stamp.x, stamp.y) - Vector2.ONE * reach).floor())
+		var last := Vector2i((Vector2(stamp.x, stamp.y) + Vector2.ONE * reach).ceil())
+		var area := Rect2i(first, last - first).intersection(field)
+		first = _first_chunk(area)
+		stamp_chunks[i] = _link_chunks(Rect2i(first, _last_chunk(area) - first), parents)
+	for span in loose_cells:
+		_link_chunks(span, parents)
+	var clusters: Dictionary[Vector2i, Batch.Cluster] = {}
+	for key in parents:
+		var root := _find_root(key, parents)
+		if not clusters.has(root):
+			var fresh := Batch.Cluster.new()
+			fresh.bounds = field.grow(-1) if snap_border else field
+			fresh.chunk_cells = chunk_cells
+			fresh.grid = (cells + Vector2i.ONE * (chunk_cells - 1)) / chunk_cells
+			fresh.cells_per_metre = 1.0 / spacing
+			fresh.ceiling = SNOW_MAX_HEIGHT / spacing
+			clusters[root] = fresh
+			batch.clusters.append(fresh)
+		var copy := chunks[key].snapshot()
+		clusters[root].chunks[key] = copy
+		batch.work.append(copy)
+	for span in loose_cells:
+		clusters[_find_root(span.position, parents)].loose.merge(loose_cells[span])
+	loose_cells = {}
+	# Every cluster sees all the snowfall, in order with its own stamps.
+	var snowfall := 0.0
+	for i in submitted:
+		var operation := _edit_to_stamp(queued_edits[i])
+		if operation.z == 0.0:
+			snowfall += operation.w
+			for cluster in batch.clusters:
+				cluster.events.append(operation)
+				cluster.shares.append(0.0)
+		else:
+			var cluster := clusters[_find_root(stamp_chunks[i], parents)]
+			cluster.events.append(operation)
+			cluster.shares.append(queued_edits[i].displaced)
+	if snowfall > 0.0:
+		for key in chunks:
+			if not parents.has(key) and chunks[key].refillable:
+				chunks[key].snow(snowfall)
+				pending_shapes[key] = true
+	var count := batch.clusters.size()
+	if use_thread and count > 0:
+		group_id = WorkerThreadPool.add_group_task(batch.run_cluster, count, mini(4, count), false, "Physical snow")
+	else:
+		for i in count:
+			batch.run_cluster(i)
+		_finish_chunk_workers()
+
+## Put all chunks of [param span], an inclusive first and last chunk, in one group and return one of them.
+func _link_chunks(span: Rect2i, parents: Dictionary[Vector2i, Vector2i]) -> Vector2i:
+	var first := span.position
+	var last := span.end
+	for z in range(first.y, last.y + 1):
+		for x in range(first.x, last.x + 1):
+			var key := Vector2i(x, z)
+			if not parents.has(key):
+				parents[key] = key
+			parents[_find_root(key, parents)] = _find_root(first, parents)
+	return first
+
+## Representative chunk of a group.
+func _find_root(key: Vector2i, parents: Dictionary[Vector2i, Vector2i]) -> Vector2i:
+	while parents[key] != key:
+		key = parents[key]
+	return key
+
 ## Pack an edit for the workers. Snowfall has no diameter, which is how they tell it apart.
 func _edit_to_stamp(edit: Dictionary) -> Vector4:
 	if edit.has(&"snowfall"):
@@ -242,6 +334,12 @@ func _finish_chunk_workers(publish: bool = true) -> void:
 			chunks[key] = chunk
 			if chunk.changed:
 				pending_shapes[key] = true
+		for cluster in batch.clusters:
+			for span in cluster.leftover:
+				if loose_cells.has(span):
+					loose_cells[span].merge(cluster.leftover[span])
+				else:
+					loose_cells[span] = cluster.leftover[span]
 	queued_edits = queued_edits.slice(submitted)
 	submitted = 0
 	batch = null

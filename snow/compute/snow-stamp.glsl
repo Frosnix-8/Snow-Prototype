@@ -19,7 +19,8 @@ struct Stamp {
 	float value;
 	uint operation;
 	ivec2 pixel_start;
-	ivec2 padding;
+	float metres; // radius in metres, zero without physical snow
+	float displaced; // share of the removed snow that snow-rim.glsl piles up outside
 };
 
 layout(binding = 1, std430) restrict readonly buffer StampBuffer {
@@ -29,7 +30,11 @@ layout(binding = 1, std430) restrict readonly buffer StampBuffer {
 // Triples of tile coordinates, word offset and count, followed by stamp indices.
 layout(binding = 2, std430) restrict readonly buffer BinBuffer { int words[]; };
 
+// One word per pixel, 4096 per bin: removed snow as a half float, then the index of the stamp that pressed it.
+layout(binding = 3, std430) restrict writeonly buffer Pressed { uint pressed[]; };
+
 // Decode before max/refill and encode once after all overlapping operations.
+// X is the snowfall offset. Y asks for the record of pressed snow.
 layout(push_constant) uniform Weather { vec4 offset; } weather;
 
 void main() {
@@ -41,6 +46,8 @@ void main() {
 	int end = start + words[header + 2];
 	float result = clamp(imageLoad(snow_atlas, pixel).r - weather.offset.x, 0.0, 1.0);
 	bool touched = false;
+	float removed = 0.0;
+	uint owner = 0xFFFFu;
 	for (int i = start; i < end; ++i) {
 		Stamp s = stamps[words[i]];
 		if (any(lessThan(pixel, s.pixel_start)) || any(greaterThanEqual(pixel, s.pixel_end))) continue;
@@ -49,9 +56,18 @@ void main() {
 		if (dist_sq >= 1.0) continue;
 		float weight = smoothstep(0.0, 1.0, 1.0 - sqrt(dist_sq));
 		float value = clamp(s.value * weight, 0.0, 1.0);
-		if (s.operation == OP_MAX_COMPRESS) result = max(result, value);
+		if (s.operation == OP_MAX_COMPRESS) {
+			// Snow already lying on the stamp's floor belongs to it unless another stamp just pressed it.
+			if (value > result || (value > result - 0.0005 && removed == 0.0)) owner = uint(words[i]);
+			removed += max(value - result, 0.0);
+			result = max(result, value);
+		}
 		else if (s.operation == OP_ACCUMULATE) result = max(result - value, 0.0);
 		touched = true;
 	}
 	if (touched) imageStore(snow_atlas, pixel, vec4(result + weather.offset.x));
+	if (weather.offset.y > 0.0) {
+		uint slot = gl_WorkGroupID.z * 4096u + gl_GlobalInvocationID.y * 64u + gl_GlobalInvocationID.x;
+		pressed[slot] = (packHalf2x16(vec2(removed, 0.0)) & 0xFFFFu) | (owner << 16);
+	}
 }

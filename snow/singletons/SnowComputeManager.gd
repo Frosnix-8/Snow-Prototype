@@ -82,6 +82,44 @@ var active_tiles := 0
 var full_pass := false
 var exact_pass := false
 
+## How displaced snow moves, shared with the collision workers.
+const Physics = preload("../scripts/snow_physics.gd")
+## Physical snow works on at most this many tiles at once, 16 MB of copies. Later tiles wait for their turn.
+const PHYSICS_TILES := 1024
+## Fields that can settle at the same time.
+const PHYSICS_FIELDS := 64
+## Steps per second of the settling pass, whatever the frame rate.
+const PHYSICS_RATE := 30.0
+## Distances in metres over which consecutive settling steps move snow. Zero means neighbouring pixels.
+const PHYSICS_STRIDES: Array[float] = [0.2, 0.1, 0.05, 0.0]
+## How uneven a fresh rim looks. Only visual.
+const RIM_ROUGHNESS := 0.45
+
+## False leaves the plain press-down behavior. Set by the snow/physical_snow project setting.
+var physical := Physics.is_enabled()
+var rim_shader := RID()
+var rim_pipeline := RID()
+var rim_set := RID()
+var settle_shader := RID()
+var settle_pipeline := RID()
+var settle_set := RID()
+## One word per pixel of each working tile. The rim and settling passes take turns using it.
+var scratch_buffer := RID()
+var scratch_tiles := 0
+## Maps every atlas tile to its position in the list being processed, or -1.
+var table_buffer := RID()
+var settle_buffer := RID()
+var field_buffer := RID()
+## Settling step in which each atlas tile last moved. Written and read by the shader, which skips resting tiles.
+var motion_buffer := RID()
+var steep_buffer := RID()
+## Remaining steps of each settling tile. Keys are the tile coordinates with the field index above bit 16.
+var settling: Dictionary[int, int] = {}
+## Pixel rectangle of each settling field and its index in the field buffer.
+var settling_fields: Dictionary[Rect2i, int] = {}
+var settle_clock := 0.0
+var settle_step := 0
+
 ## Reference path for profiling and comparing the previous global settling behavior.
 var regional_updates := true
 
@@ -169,6 +207,7 @@ func _ready() -> void:
 		fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
 		slope_texture.texture_rd_rid = rd.texture_create(fmt, RDTextureView.new())
 	_compile_noise_shader()
+	_compile_physics_shaders()
 	_create_atlas()
 	tile_buffer = rd.storage_buffer_create(4 * (atlas_resolution >> 6) * (atlas_resolution >> 6))
 	_create_displayed_atlas()
@@ -196,6 +235,26 @@ func _compile_mipmap_shader() -> void:
 	var spirv : RDShaderSPIRV = MIPMAP_SHADER.get_spirv()
 	mipmap_shader = rd.shader_create_from_spirv(spirv)
 	mipmap_pipeline = rd.compute_pipeline_create(mipmap_shader)
+
+## Compile the rim and settling passes and allocate the buffers whose size never changes.
+func _compile_physics_shaders() -> void:
+	# Headless runs have no GPU. The collision still uses physical snow there.
+	if rd == null:
+		physical = false
+		return
+	var folder: String = get_script().resource_path.get_base_dir().path_join("../compute").simplify_path()
+	rim_shader = rd.shader_create_from_spirv((load(folder.path_join("snow-rim.glsl")) as RDShaderFile).get_spirv())
+	rim_pipeline = rd.compute_pipeline_create(rim_shader)
+	settle_shader = rd.shader_create_from_spirv((load(folder.path_join("snow-settle.glsl")) as RDShaderFile).get_spirv())
+	settle_pipeline = rd.compute_pipeline_create(settle_shader)
+	var side := atlas_resolution >> 6
+	table_buffer = rd.storage_buffer_create(4 * side * side)
+	settle_buffer = rd.storage_buffer_create(8 * PHYSICS_TILES)
+	field_buffer = rd.storage_buffer_create(32 * PHYSICS_FIELDS)
+	var never := PackedInt32Array()
+	never.resize(side * side)
+	motion_buffer = rd.storage_buffer_create(4 * side * side, never.to_byte_array())
+	_reserve_scratch(1)
 
 ## Compile noise generation.
 func _compile_noise_shader() -> void:
@@ -226,6 +285,8 @@ func _create_atlas(initial_value: float = 0.0) -> void:
 	_stamps_mutex.lock()
 	pending_stamps.clear()
 	_stamps_mutex.unlock()
+	settling.clear()
+	settling_fields.clear()
 	_set_snowfall(0.0)
 	_invalidate_all()
 
@@ -432,6 +493,7 @@ func _process(delta: float) -> void:
 		_invalidate_all()
 	if not stamps.is_empty():
 		_apply_pending_stamps(stamps)
+	_settle_snow(delta)
 	var rebase := 0.0
 	if ambient_accumulation_enabled and ambient_accumulation_rate > 0.0:
 		var accumulated := snowfall_offset + ambient_accumulation_rate * delta
@@ -448,36 +510,142 @@ func _process(delta: float) -> void:
 	_smooth_atlas_step(delta, rebase)
 	_generate_atlas_mipmaps()
 
+## The atlas image as a uniform for the passes that edit it.
+func _atlas_uniform() -> RDUniform:
+	var image := RDUniform.new()
+	image.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+	image.binding = 0
+	image.add_id(atlas_texture)
+	return image
+
+## Grow the per-pixel scratch buffer to hold [param count] tiles. Sets that used the old buffer are dropped.
+func _reserve_scratch(count: int) -> void:
+	if count <= scratch_tiles:
+		return
+	for handle in [stamp_set, rim_set, settle_set, scratch_buffer, steep_buffer]:
+		if handle.is_valid():
+			rd.free_rid(handle)
+	stamp_set = RID()
+	rim_set = RID()
+	settle_set = RID()
+	scratch_tiles = mini(nearest_po2(maxi(64, count)), PHYSICS_TILES)
+	scratch_buffer = rd.storage_buffer_create(scratch_tiles * 64 * 64 * 4)
+	steep_buffer = rd.storage_buffer_create(scratch_tiles * 64 * 4)
+
+## Tell the shaders where to find each tile of the list being processed.
+func _upload_table(keys: PackedInt32Array) -> void:
+	if rd == null:
+		return
+	var side := atlas_resolution >> 6
+	var table := PackedInt32Array()
+	table.resize(side * side)
+	table.fill(-1)
+	for i in keys.size():
+		table[((keys[i] >> 8) & 255) * side + (keys[i] & 255)] = i
+	rd.buffer_update(table_buffer, 0, table.size() * 4, table.to_byte_array())
+
+## Keep the tiles around a physical stamp settling for a while. [param lo] and [param hi] are inclusive pixels.
+func _wake_tiles(lo: Vector2i, hi: Vector2i, bounds: Rect2i, pixels_per_metre: Vector2) -> void:
+	if rd == null: # Headless runs have no GPU.
+		return
+	if not settling_fields.has(bounds):
+		if settling_fields.size() >= PHYSICS_FIELDS:
+			return
+		var index := settling_fields.size()
+		settling_fields[bounds] = index
+		var data := PackedInt32Array([bounds.position.x, bounds.position.y, bounds.end.x, bounds.end.y]).to_byte_array()
+		data.append_array(PackedFloat32Array([pixels_per_metre.x, pixels_per_metre.y, 0.0, 0.0]).to_byte_array())
+		rd.buffer_update(field_buffer, index * 32, 32, data)
+	# Snow slides well under half a metre past the rim.
+	var margin := Vector2i((pixels_per_metre * 0.5).ceil())
+	lo = (lo - margin).max(bounds.position)
+	hi = (hi + margin).min(bounds.end - Vector2i.ONE)
+	var steps := ceili(Physics.SETTLE_SECONDS * PHYSICS_RATE)
+	var field := settling_fields[bounds] << 16
+	for y in range(lo.y >> 6, (hi.y >> 6) + 1):
+		for x in range(lo.x >> 6, (hi.x >> 6) + 1):
+			settling[x | (y << 8) | field] = steps
+
+## Slide snow that is too steep, at a fixed rate. The atlas is never read back, so tiles settle for a fixed time.
+func _settle_snow(delta: float) -> void:
+	if settling.is_empty():
+		settle_clock = 0.0
+		return
+	settle_clock = minf(settle_clock + delta * PHYSICS_RATE, 2.0)
+	while settle_clock >= 0.999 and not settling.is_empty():
+		settle_clock = maxf(settle_clock - 1.0, 0.0)
+		var keys := PackedInt32Array(settling.keys().slice(0, PHYSICS_TILES))
+		settle_step += 1
+		var entries := PackedInt32Array()
+		var full := ceili(Physics.SETTLE_SECONDS * PHYSICS_RATE)
+		for key in keys:
+			entries.append(key)
+			entries.append(settle_step - full + settling[key])
+			settling[key] -= 1
+			if settling[key] <= 0:
+				settling.erase(key)
+			if settle_frames_left < SETTLE_FRAMES:
+				tile_life[key & 0xFFFF] = SETTLE_FRAMES
+		_reserve_scratch(keys.size())
+		if not settle_set.is_valid():
+			settle_set = rd.uniform_set_create([_atlas_uniform(), _storage(1, settle_buffer), _storage(2, table_buffer),
+					_storage(3, scratch_buffer), _storage(4, field_buffer), _storage(5, motion_buffer), _storage(6, steep_buffer)], settle_shader, 0)
+		rd.buffer_update(settle_buffer, 0, entries.size() * 4, entries.to_byte_array())
+		_upload_table(keys)
+		var stride := PHYSICS_STRIDES[settle_step % PHYSICS_STRIDES.size()]
+		var list := rd.compute_list_begin()
+		rd.compute_list_bind_compute_pipeline(list, settle_pipeline)
+		rd.compute_list_bind_uniform_set(list, settle_set, 0)
+		for mode: int in [2, 0, 1]:
+			var params := PackedFloat32Array([snowfall_offset, stride, mode, SnowSurface.SNOW_MAX_HEIGHT,
+					Physics.STABLE_SLOPE, Physics.NARROW_SLOPE, Physics.NARROW_START, Physics.NARROW_FULL,
+					Physics.NARROW_REACH, Physics.FLOW, Physics.SLIDE_KEEP, settle_step]).to_byte_array()
+			rd.compute_list_set_push_constant(list, params, params.size())
+			rd.compute_list_dispatch(list, 8, 8, keys.size())
+			if mode != 1:
+				rd.compute_list_add_barrier(list)
+		rd.compute_list_end()
+
 ## Geometric growth avoids per-frame RID churn. Upload both arrays before recording.
 func _upload_stamps(data: PackedByteArray, bins: PackedByteArray) -> void:
 	if data.size() > stamp_capacity or bins.size() > bin_capacity:
-		for handle in [stamp_set, stamp_buffer, bin_buffer]:
+		for handle in [stamp_set, rim_set, stamp_buffer, bin_buffer]:
 			if handle.is_valid():
 				rd.free_rid(handle)
+		stamp_set = RID()
+		rim_set = RID()
 		stamp_capacity = maxi(stamp_capacity, nearest_po2(maxi(4096, data.size())))
 		bin_capacity = maxi(bin_capacity, nearest_po2(maxi(16384, bins.size())))
 		stamp_buffer = rd.storage_buffer_create(stamp_capacity)
 		bin_buffer = rd.storage_buffer_create(bin_capacity)
-		var image := RDUniform.new()
-		image.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
-		image.binding = 0
-		image.add_id(atlas_texture)
-		stamp_set = rd.uniform_set_create([image, _storage(1, stamp_buffer), _storage(2, bin_buffer)], shader, 0)
+	if not stamp_set.is_valid():
+		var bindings := [_atlas_uniform(), _storage(1, stamp_buffer), _storage(2, bin_buffer), _storage(3, scratch_buffer)]
+		stamp_set = rd.uniform_set_create(bindings, shader, 0)
+		rim_set = rd.uniform_set_create(bindings + [_storage(4, table_buffer)], rim_shader, 0)
 	rd.buffer_update(stamp_buffer, 0, data.size(), data)
 	rd.buffer_update(bin_buffer, 0, bins.size(), bins)
 
 ## Each tile owns its pixels. Preserve insertion order for mixed compression and refill.
 func _apply_pending_stamps(stamps: Array[Dictionary]) -> void:
 	var bins: Dictionary[int, Array] = {}
+	var rims := false
 	for i in stamps.size():
 		var stamp := stamps[i]
 		var center: Vector2 = stamp.uv * atlas_resolution
 		var radius: Vector2 = stamp.radii * atlas_resolution
 		var bounds: Rect2i = stamp.bounds
+		var metres: float = stamp.metres
+		var pixels_per_metre := radius / metres if metres > 0.0 else Vector2.ZERO
+		if stamp.displaced > 0.0:
+			# The rim lies outside the stamp.
+			radius += Physics.rim_width(metres) * pixels_per_metre
+			rims = true
 		var lo := Vector2i((center - radius).floor()).max(bounds.position)
 		var hi := Vector2i((center + radius).ceil()).min(bounds.end - Vector2i.ONE)
 		if lo.x > hi.x or lo.y > hi.y:
 			continue
+		if metres > 0.0:
+			_wake_tiles(lo, hi, bounds, pixels_per_metre)
 		for y in range(lo.y >> 6, (hi.y >> 6) + 1):
 			for x in range(lo.x >> 6, (hi.x >> 6) + 1):
 				var key := x | (y << 8)
@@ -498,13 +666,26 @@ func _apply_pending_stamps(stamps: Array[Dictionary]) -> void:
 				words.append(index)
 			if settle_frames_left < SETTLE_FRAMES:
 				tile_life[key] = SETTLE_FRAMES
+		# A huge batch only presses. The shader packs stamp indices into 16 bits.
+		rims = rims and bins.size() <= PHYSICS_TILES and stamps.size() < 0xFFFF
+		if rims:
+			_reserve_scratch(bins.size())
+			_upload_table(PackedInt32Array(bins.keys()))
 		_upload_stamps(_pack_stamps(stamps), words.to_byte_array())
 		var list := rd.compute_list_begin()
 		rd.compute_list_bind_compute_pipeline(list, pipeline)
 		rd.compute_list_bind_uniform_set(list, stamp_set, 0)
-		var weather := PackedFloat32Array([snowfall_offset, 0.0, 0.0, 0.0])
+		var weather := PackedFloat32Array([snowfall_offset, float(rims), 0.0, 0.0])
 		rd.compute_list_set_push_constant(list, weather.to_byte_array(), 16)
 		rd.compute_list_dispatch(list, 8, 8, bins.size())
+		if rims:
+			rd.compute_list_add_barrier(list)
+			rd.compute_list_bind_compute_pipeline(list, rim_pipeline)
+			rd.compute_list_bind_uniform_set(list, rim_set, 0)
+			var params := PackedFloat32Array([snowfall_offset, Physics.RIM_WIDTH, Physics.RIM_MIN_WIDTH, RIM_ROUGHNESS,
+					Physics.RIM_MAX_WIDTH, 0.0, 0.0, 0.0])
+			rd.compute_list_set_push_constant(list, params.to_byte_array(), 32)
+			rd.compute_list_dispatch(list, 8, 8, bins.size())
 		rd.compute_list_end()
 
 ## Only a rebase subtracts stored depth. Ordinary storms move the sampling origin.
@@ -525,19 +706,25 @@ func request_stamp(atlas_uv: Vector2, radius_uv: float, value: float, operation:
 	request_region_stamp(atlas_uv, Vector2.ONE * radius_uv, value, operation,
 			Rect2i(Vector2i.ZERO, Vector2i.ONE * atlas_resolution))
 
-## Queue one normalized stamp clipped to an exclusive pixel rectangle.
-func request_region_stamp(uv: Vector2, radii: Vector2, value: float, operation: int, bounds: Rect2i) -> void:
+## Queue one normalized stamp clipped to an exclusive pixel rectangle.[br]
+## [param metres] is the radius on the ground. Leave it at zero to press without physical snow.
+## [param displaced] is the share of the removed snow that piles up around the stamp.
+func request_region_stamp(uv: Vector2, radii: Vector2, value: float, operation: int, bounds: Rect2i,
+		metres := 0.0, displaced := 0.0) -> void:
 	if radii.x <= 0 or radii.y <= 0 or value <= 0:
 		return
 	bounds = bounds.intersection(Rect2i(Vector2i.ZERO, Vector2i.ONE * atlas_resolution))
 	if not bounds.has_area():
 		return
+	if not physical or metres <= 0.0:
+		metres = 0.0
+		displaced = 0.0
 	_stamps_mutex.lock()
-	pending_stamps.append({&"uv": uv, &"radii": radii, &"value": value,
-			&"operation": operation, &"bounds": bounds})
+	pending_stamps.append({&"uv": uv, &"radii": radii, &"value": value, &"operation": operation,
+			&"bounds": bounds, &"metres": metres, &"displaced": displaced if operation == OP_MAX_COMPRESS else 0.0})
 	_stamps_mutex.unlock()
 
-## 48-byte std430 record with both reservation bounds, strength, operation and padding.
+## 48-byte std430 record with both reservation bounds, strength, operation, radius in metres and displaced share.
 func _pack_stamps(stamps: Array[Dictionary]) -> PackedByteArray:
 	var bytes := PackedByteArray()
 	bytes.resize(stamps.size() * 48)
@@ -556,6 +743,8 @@ func _pack_stamps(stamps: Array[Dictionary]) -> PackedByteArray:
 		bytes.encode_u32(offset + 28, stamp[&"operation"])
 		bytes.encode_s32(offset + 32, bounds.position.x)
 		bytes.encode_s32(offset + 36, bounds.position.y)
+		bytes.encode_float(offset + 40, stamp[&"metres"])
+		bytes.encode_float(offset + 44, stamp[&"displaced"])
 		offset += 48
 	return bytes
 
@@ -571,7 +760,9 @@ func _exit_tree() -> void:
 		rd.free_rid(handle)
 	var slopes := slope_texture.texture_rd_rid
 	slope_texture.texture_rd_rid = RID()
-	for handle in [slopes, slope_pipeline, slope_shader, noise_uniform_set, stamp_set, smoothing_uniform_set, stamp_buffer, bin_buffer, tile_buffer,
+	for handle in [slopes, slope_pipeline, slope_shader, noise_uniform_set, stamp_set, rim_set, settle_set, smoothing_uniform_set,
+			rim_pipeline, settle_pipeline, rim_shader, settle_shader,
+			scratch_buffer, table_buffer, settle_buffer, field_buffer, motion_buffer, steep_buffer, stamp_buffer, bin_buffer, tile_buffer,
 			noise_image_rd, displayed_atlas_texture, atlas_texture, noise_pipeline,
 			smoothing_pipeline, mipmap_pipeline, pipeline,
 			noise_shader, smoothing_shader, mipmap_shader, shader]:
