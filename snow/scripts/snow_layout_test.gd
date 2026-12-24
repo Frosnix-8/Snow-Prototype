@@ -38,8 +38,9 @@ func _ready() -> void:
 	scene.free()
 	var demo = preload("../scenes/snow_experiment.tscn").instantiate()
 	add_child(demo)
-	assert(demo.get_node("Field").pixels.size == Vector2i(1792, 1792))
-	assert(demo.get_node("Snippet").pixels.size == Vector2i(240, 400))
+	# Compare with the scene's own values, so that editing the demo does not break this test.
+	for body in [demo.get_node("Field"), demo.get_node("Snippet")]:
+		assert(body.pixels.size == Vector2i((body.metres * sqrt(body.texels_per_square_metre)).ceil()))
 	demo.free()
 	var invalid := Node3D.new()
 	_surface(invalid, Vector2(16, 16), 16641, true)
