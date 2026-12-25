@@ -37,8 +37,8 @@ instance uniform vec4 edge_strides = vec4(1.0);
 instance uniform vec2 patch_segments = vec2(64.0);
 // Zero disables morphing on snippets, legacy surfaces and opted-out fields.
 instance uniform float morph_levels = 0.0;
-// Legacy root distance, or this patch’s collapse end in metres for negative morph_levels.
-uniform float regular_step = 2.0; // Parent range multiplier from the CPU.
+// Growth of the collapse distance from one ring to the next. UnifiedSnow sets it.
+uniform float regular_step = 2.0;
 // Legacy root distance, or this patch’s collapse end in metres for negative morph_levels.
 instance uniform float root_distance = 1.0;
 // Detail repeats per atlas UV unit, zero selects the original tile mapping.
@@ -318,22 +318,32 @@ float sample_relative_snow_height(vec2 uv, float mip_level) {
 		1.0
 	);
 }
-// Pinned corners must contribute zero to both ends of a stitched segment.
-float vertex_height(vec2 uv) {
+
+// Distance from the edge of the surface, in atlas UV, that still counts as on it. It only covers rounding errors.
+const float BORDER_TOLERANCE = 0.0000001;
+
+// Whether a vertex belongs to the exterior ring that snap_border pins to the ground. Both vertex heights ask this, so
+// that every surface ends at the same place.
+bool on_pinned_border(vec2 uv) {
 	vec2 edge = min(uv - surface_bounds.xy, surface_bounds.zw - uv);
-	if (snap_border && min(edge.x, edge.y) <= 0.0000001) {
-		return 0.0;
-	}
-	return sample_snow_height(uv);
+	return snap_border && min(edge.x, edge.y) <= BORDER_TOLERANCE;
 }
 
-// Height of a vertex on the rebuilt surface, with the exterior ring pinned to the ground if asked.
+// Height of a vertex in metres. Pinned corners must contribute zero to both ends of a stitched segment.
+float vertex_height(vec2 uv) {
+	return on_pinned_border(uv) ? 0.0 : sample_snow_height(uv);
+}
+
+// The same on the rebuilt surface, at an atlas mip.
 float smooth_vertex_height(vec2 uv, float mip) {
-	vec2 edge = min(uv - surface_bounds.xy, surface_bounds.zw - uv);
-	if (snap_border && min(edge.x, edge.y) <= 0.0000001) {
-		return 0.0;
-	}
-	return (1.0 - smooth_snow(uv, mip).z) * max_height;
+	return on_pinned_border(uv) ? 0.0 : (1.0 - smooth_snow(uv, mip).z) * max_height;
+}
+
+// Height of the rebuilt surface for a vertex at xz, in local metres. The mip follows the distance to the camera.
+float smooth_mesh_height(vec2 uv, vec2 xz, vec3 camera_local) {
+	float spacing = spacing_mip(vec3(xz.x, max_height * 0.5, xz.y) - camera_local);
+	// The smoothing covers one more mip than it samples.
+	return smooth_vertex_height(uv, clamp(spacing - 1.0, 0.0, LAST_HEIGHT_MIP));
 }
 
 // Reconstruct the triangle of a coarser PlaneMesh. Godot splits each cell
@@ -378,20 +388,31 @@ float morph_height(vec2 uv, vec3 offset_m, float minimum_lod) {
 	return mix(base, grid_height(uv, level + 1.0), weight);
 }
 
+// Rings a vertex can collapse through.
+const int MORPH_STEPS = 6;
+// Where a ring starts to collapse, as the square of its share of the collapse distance: 0.49 is 70 %.
+const float RING_START = 0.49;
+// Where the finer ring around the camera ends, as the square of the same distance. It equals RING_START, so that this
+// ring is gone where the next one starts to collapse. Keep it that way, or gaps open between them.
+const float NEAR_RING_END = RING_START;
+// Where the finer ring starts to collapse, as the square of its share of its own end. Raising it keeps the finest mesh
+// farther out but makes the change more sudden.
+const float NEAR_RING_START = 0.72;
+
 // Each completed step maps a 2x2 group onto the parent lattice. Re-evaluate
 // distance at the surviving point so stitched neighbours agree at every level.
 // UV, displacement, normals and detail coordinates all follow that same point.
 vec2 regular_morph_uv(vec2 uv, vec3 camera_local) {
 	vec2 grid = round(uv * patch_segments);
 	float end_m = root_distance;
-	for (int i = 0; i < 6; i++) {
+	for (int i = 0; i < MORPH_STEPS; i++) {
 		if (float(lod_level + i) >= -morph_levels) { break; }
 		vec2 xz = patch_center + (grid / patch_segments - 0.5) * leaf_size;
 		vec3 delta = vec3(xz.x, max_height * 0.5, xz.y) - camera_local;
 		// The near ring blends in a narrower band that ends where the first ring starts to blend.
 		bool near = lod_level + i < 0;
-		float t = dot(delta, delta) / (end_m * end_m * (near ? 0.49 : 1.0));
-		float start = near ? 0.72 : 0.49;
+		float t = dot(delta, delta) / (end_m * end_m * (near ? NEAR_RING_END : 1.0));
+		float start = near ? NEAR_RING_START : RING_START;
 		if (t <= start) { break; }
 		float stride = exp2(float(i + 1));
 		vec2 parent = floor(grid / stride) * stride;
@@ -433,19 +454,13 @@ void vertex() {
 	}
 	VERTEX.xz += patch_center;
 	vec2 UV_local = (UV * (patch_extent.x > 0.0 ? patch_extent : vec2(tile_scale))) + UV_local_coordinates;
-	float spacing = 0.0;
-	if (smooth_surface && preview_compression < 0.0) {
-		vec3 camera_local = (world_to_local * MAIN_CAM_INV_VIEW_MATRIX[3]).xyz;
-		spacing = spacing_mip(vec3(VERTEX.x, max_height * 0.5, VERTEX.z) - camera_local);
-	}
 	vec3 local_up = normalize(world_to_local[1].xyz);
 	displacement_up = local_up;
 
 	if (preview_compression < 0.0) {
 		float final_height;
 		if (smooth_surface) {
-			// The smoothing covers one more mip than it samples.
-			final_height = smooth_vertex_height(UV_local, clamp(spacing - 1.0, 0.0, LAST_HEIGHT_MIP));
+			final_height = smooth_mesh_height(UV_local, VERTEX.xz, (world_to_local * MAIN_CAM_INV_VIEW_MATRIX[3]).xyz);
 		} else if (morph_levels == 0.0 || minimum_lod >= morph_levels) {
 			final_height = vertex_height(UV_local);
 		} else {
@@ -480,11 +495,52 @@ void vertex() {
 	}
 }
 
+// Rebuilt surface at a pixel. X and Y hold the slope as rise per metre along local X and Z, Z the compression from 0
+// to 1. Call it outside of branches that differ between pixels, because it takes derivatives.
+vec3 smooth_pixel(vec2 uv) {
+	vec3 surface = smooth_snow(uv, pixel_mip(uv));
+	return vec3(surface.xy * (patch_extent / leaf_size), surface.z);
+}
+
+// ============ MAIN: roughness of the snow ============
+// Cosine of the slope below which snow counts as a wall, about 37 degrees. Raising it makes gentler slopes matte.
+const float WALL_UPRIGHT = 0.80;
+// Cosine above which it counts as level, about 16 degrees.
+const float LEVEL_UPRIGHT = 0.96;
+// Metres above the snow around it, as a negative number, at which an edge is fully broken.
+const float BROKEN_EDGE = -0.10;
+// The same where an edge starts to look broken. Closer to 0 also makes small bumps matte.
+const float EVEN_EDGE = -0.03;
+// Metres below the snow around it at which snow starts to count as pressed.
+const float PRESSED_START = 0.015;
+// Metres at which it is fully pressed. Raising it leaves shallow tracks with fewer crystals.
+const float PRESSED_FULL = 0.10;
+// Roughness of uneven snow. 1 is matte.
+const float UNEVEN_ROUGHNESS = 1.0;
+// Roughness of pressed, level snow. Lowering it makes tracks shinier.
+const float PRESSED_ROUGHNESS = 0.65;
+// Roughness of a sparkling crystal. Lowering it makes the sparkles smaller and brighter.
+const float CRYSTAL_ROUGHNESS = 0.16;
+// Reflectance of snow without crystals, the default of Godot.
+const float SNOW_SPECULAR = 0.5;
+// Reflectance of a sparkling crystal. Raising it brightens the sparkles.
+const float CRYSTAL_SPECULAR = 0.9;
+
 // How even the snow is, from 0 on steep walls and raised, broken edges to 1 on level snow, pressed or not.
 // upright is the cosine of the slope. relief is the height missing to the snow around it, in metres, so it is
 // negative on a raised edge. Wide ranges keep the change soft.
 float snow_evenness(float upright, float relief) {
-	return smoothstep(0.80, 0.96, upright) * smoothstep(-0.10, -0.03, relief);
+	return smoothstep(WALL_UPRIGHT, LEVEL_UPRIGHT, upright) * smoothstep(BROKEN_EDGE, EVEN_EDGE, relief);
+}
+
+// Roughness before the coat. evenness comes from snow_evenness, packed_snow is 1 on pressed snow and facet is 1 on a
+// crystal.
+// Pressed snow is smoother and sparkles on purpose. This helps players judge depth, so keep it.
+// Roughness follows how uneven the surface is, not whether something disturbed it: the level floor of a
+// footprint stays smooth, and its broken edge is matte.
+float snow_roughness(float evenness, float packed_snow, float facet) {
+	float level = mix(fresh_roughness, PRESSED_ROUGHNESS, packed_snow);
+	return mix(mix(UNEVEN_ROUGHNESS, level, evenness), CRYSTAL_ROUGHNESS, facet);
 }
 
 // ============ MAIN: grain of broken snow ============
@@ -555,10 +611,12 @@ const float COAT_THIN = 0.15;
 // Height from which it has the whole coat. Untouched snow is higher almost everywhere.
 const float COAT_THICK = 0.45;
 
-// Weight of the icy sheen, from 0 to 1. pressed is 1 on the floor of tracks and facing is the cosine between the
-// smooth surface and the view. The coat sharpens the highlight the snow already has. CLEARCOAT would add a second
+// Weight of the icy sheen, from 0 to 1. pressed is 1 on the floor of tracks, height is in metres and facing is the
+// cosine between the smooth surface and the view. The coat sharpens the highlight the snow already has. CLEARCOAT would add a second
 // highlight for every light instead. Looking down at the snow leaves it dull, so that it does not look wet.
-float fresh_snow_coat(float evenness, float pressed, float facing) {
+float fresh_snow_coat(float evenness, float pressed, float height, float facing) {
+	// The middle of a wide crater is no lower than the snow around it, but there is little snow left on the ground.
+	pressed = max(pressed, 1.0 - smoothstep(COAT_THIN, COAT_THICK, height));
 	float flat_view = 1.0 - clamp(facing, 0.0, 1.0);
 	return fresh_coat * evenness * (1.0 - pressed) * flat_view * flat_view;
 }
@@ -578,9 +636,9 @@ void fragment() {
 	float handedness = dot(cross(base_normal, tangent), BINORMAL) < 0.0 ? -1.0 : 1.0;
 
 	bool rebuilt = smooth_surface && preview_compression < 0.0;
-	vec3 surface = rebuilt ? smooth_snow(UV_local, pixel_mip(UV_local)) : vec3(0.0);
+	vec3 surface = rebuilt ? smooth_pixel(UV_local) : vec3(0.0);
 	if (rebuilt || (preview_compression < 0.0 && !use_vertex_normals && !prototype_smooth_vertex_normal && update_normal_on_vertex_displace)) {
-		vec2 slope = rebuilt ? surface.xy * (patch_extent / leaf_size) : fragment_height_gradient(UV_local);
+		vec2 slope = rebuilt ? surface.xy : fragment_height_gradient(UV_local);
 		vec3 slope_x = vec3(1.0, 0.0, 0.0) + displacement_up * slope.x;
 		vec3 slope_z = vec3(0.0, 0.0, 1.0) + displacement_up * slope.y;
 		base_normal = normalize(mat3(VIEW_MATRIX) * MODEL_NORMAL_MATRIX * cross(slope_z, slope_x));
@@ -654,9 +712,9 @@ void fragment() {
 	}
 	// Pressed snow without the fade of the crystals. Only the coat needs it far away.
 	float pressed = 0.0;
-	if (max_height - local_height > 0.015 && (crystal_weight > 0.0 || fresh_coat > 0.0)) {
+	if (max_height - local_height > PRESSED_START && (crystal_weight > 0.0 || fresh_coat > 0.0)) {
 		relief = sample_average_snow_height(UV_local, 3.0) - local_height;
-		pressed = smoothstep(0.015, 0.10, relief);
+		pressed = smoothstep(PRESSED_START, PRESSED_FULL, relief);
 		packed_snow = pressed * crystal_weight;
 		if (packed_snow * resolved > 0.0) {
 			vec3 seed = fract(floor(grain).xyx * vec3(0.1031, 0.1030, 0.0973));
@@ -667,21 +725,17 @@ void fragment() {
 			NORMAL = normalize(NORMAL + facet * (tangent * tilt.x + binormal * tilt.y));
 		}
 	}
-	// Pressed snow is smoother and sparkles on purpose. This helps players judge depth, so keep it.
-	// Roughness follows how uneven the surface is, not whether something disturbed it: the level floor of a
-	// footprint stays smooth, and its broken edge is matte. The slope before fine detail keeps this from flickering.
+	// The slope before fine detail keeps the roughness from flickering.
 	float evenness = snow_evenness(dot(base_normal, VIEW_MATRIX[1].xyz), relief * crystal_weight);
-	ROUGHNESS = mix(mix(1.0, mix(fresh_roughness, 0.65, packed_snow), evenness), 0.16, facet);
-	SPECULAR = mix(0.5, 0.9, facet);
+	ROUGHNESS = snow_roughness(evenness, packed_snow, facet);
+	SPECULAR = mix(SNOW_SPECULAR, CRYSTAL_SPECULAR, facet);
 
 	vec3 broken = broken_snow_grain(tile_uv, local_height, evenness);
 	NORMAL = normalize(NORMAL + tangent * broken.x + binormal * broken.y);
 	// Hollows between the grains also stay darker in the shade, where the normal alone shows little.
 	ALBEDO *= 1.0 - broken.z;
 
-	// The middle of a wide crater is no lower than the snow around it, but there is little snow left on the ground.
-	pressed = max(pressed, 1.0 - smoothstep(COAT_THIN, COAT_THICK, local_height));
-	float coat = fresh_snow_coat(evenness, pressed, dot(base_normal, VIEW));
+	float coat = fresh_snow_coat(evenness, pressed, local_height, dot(base_normal, VIEW));
 	ROUGHNESS = mix(ROUGHNESS, COAT_ROUGHNESS, coat_narrowing(coat));
 	SPECULAR = mix(SPECULAR, COAT_SPECULAR, coat);
 
