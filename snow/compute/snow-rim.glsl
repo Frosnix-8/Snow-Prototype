@@ -53,13 +53,17 @@ float rim_width(float radius) {
 
 // Samples along a ray through a stamp. More give a smoother rim and cost more.
 const int SAMPLES = 24;
+// Times the search for the edge halves the gap between two samples.
+const int EDGE_STEPS = 4;
+// Index in the pressed buffer that stands for no stamp.
+const uint NOT_PRESSED = 0xFFFFu;
 
 // Record of the pressed buffer at a pixel. Pixels off the atlas or in tiles without a stamp count as not pressed.
 uint pressed_at(ivec2 pixel) {
 	ivec2 size = imageSize(snow_atlas);
-	if (any(lessThan(pixel, ivec2(0))) || any(greaterThanEqual(pixel, size))) return 0xFFFF0000u;
+	if (any(lessThan(pixel, ivec2(0))) || any(greaterThanEqual(pixel, size))) return NOT_PRESSED << 16;
 	int slot = table[(pixel.y >> 6) * (size.x >> 6) + (pixel.x >> 6)];
-	if (slot < 0) return 0xFFFF0000u;
+	if (slot < 0) return NOT_PRESSED << 16;
 	return pressed[slot * 4096 + (pixel.y & 63) * 64 + (pixel.x & 63)];
 }
 
@@ -83,65 +87,95 @@ float crumbs(vec2 place, float frequency, float pixels_per_metre) {
 	return noise(place * frequency) * smoothstep(1.0, 5.0, pixels_per_metre / frequency);
 }
 
-// Add up what every stamp of this tile pushed onto this pixel, then raise the snow by it.
-void main() {
-	int header = int(gl_WorkGroupID.z) * 3;
-	int key = words[header];
-	ivec2 pixel = ivec2(key & 255, key >> 8) * 64 + ivec2(gl_GlobalInvocationID.xy);
-	vec2 size = vec2(imageSize(snow_atlas));
-	vec2 uv = (vec2(pixel) + 0.5) / size;
-	int start = words[header + 1];
-	int end = start + words[header + 2];
-	uint own = pressed_at(pixel) >> 16;
-	float deposit = 0.0;
-	for (int i = start; i < end; ++i) {
-		uint index = uint(words[i]);
-		Stamp s = stamps[index];
-		if (s.displaced <= 0.0) continue;
-		if (any(lessThan(pixel, s.pixel_start)) || any(greaterThanEqual(pixel, s.pixel_end))) continue;
-		// Snow landing under this or a later stamp is squashed right away.
-		if (own != 0xFFFFu && own >= index) continue;
-		vec2 d = (uv - s.uv_center) / s.radii;
-		float dist = length(d);
-		float r = dist * s.metres;
-		if (dist < 0.001 || r >= s.metres + rim_width(s.metres)) continue;
-		vec2 ray = d / dist * s.radii * size;
-		vec2 center = s.uv_center * size;
-		// Add up the removed snow and find where the stamp stops touching the surface.
-		float volume = 0.0;
-		float edge = 0.0;
-		for (int k = 0; k < SAMPLES; ++k) {
-			float t = (float(k) + 0.5) / float(SAMPLES);
-			uint data = pressed_at(ivec2(floor(center + ray * t)));
-			if ((data >> 16) != index) continue;
-			edge = t;
-			volume += unpackHalf2x16(data & 0xFFFFu).x * t;
-		}
-		volume *= s.metres * s.metres / float(SAMPLES);
-		if (volume <= 0.0) continue;
-		// Refine the edge, or the rim would show the sample spacing as steps.
-		float outside = edge + 1.0 / float(SAMPLES);
-		for (int k = 0; k < 4; ++k) {
-			float middle = 0.5 * (edge + outside);
-			if ((pressed_at(ivec2(floor(center + ray * middle))) >> 16) == index) edge = middle;
-			else outside = middle;
-		}
-		edge *= s.metres;
-		float width = rim_width(edge);
-		float t = (r - edge) / width;
-		if (t <= 0.0 || t >= 1.0) continue;
-		// t(1-t)^2 rises quickly and trails off. Its integrals over 1 and t are 1/12 and 1/30.
-		deposit += s.displaced * volume * t * (1.0 - t) * (1.0 - t) / (width * (edge / 12.0 + width / 30.0));
+// ============ MAIN: rim of one stamp ============
+
+// Snow that one stamp removed along the ray through this pixel, in cubic metres per radian. edge returns the share of
+// the ray where the stamp last touched the surface.
+float removed_volume(uint index, vec2 center, vec2 ray, float metres, out float edge) {
+	float volume = 0.0;
+	edge = 0.0;
+	for (int k = 0; k < SAMPLES; ++k) {
+		float t = (float(k) + 0.5) / float(SAMPLES);
+		uint data = pressed_at(ivec2(floor(center + ray * t)));
+		if ((data >> 16) != index) continue;
+		edge = t;
+		volume += unpackHalf2x16(data & 0xFFFFu).x * t;
 	}
-	if (deposit <= 0.0) return;
-	// Crumbs. The mean of the noise is zero, so the volume stays the same.
-	vec2 pixels_per_metre = vec2(1.0);
+	return volume * (metres * metres / float(SAMPLES));
+}
+
+// Find the edge more precisely than the samples do, or the rim would show their spacing as steps.
+float refine_edge(uint index, vec2 center, vec2 ray, float edge) {
+	float outside = edge + 1.0 / float(SAMPLES);
+	for (int k = 0; k < EDGE_STEPS; ++k) {
+		float middle = 0.5 * (edge + outside);
+		if ((pressed_at(ivec2(floor(center + ray * middle))) >> 16) == index) edge = middle;
+		else outside = middle;
+	}
+	return edge;
+}
+
+// Height in metres of a rim that holds this volume, at a distance from the center. edge is where the rim starts, also
+// in metres.
+float rim_height(float volume, float edge, float distance_to_center) {
+	float width = rim_width(edge);
+	float t = (distance_to_center - edge) / width;
+	if (t <= 0.0 || t >= 1.0) return 0.0;
+	// t(1-t)^2 rises quickly and trails off. Its integrals over 1 and t are 1/12 and 1/30.
+	return volume * t * (1.0 - t) * (1.0 - t) / (width * (edge / 12.0 + width / 30.0));
+}
+
+// Height in metres that one stamp piles up at a pixel. pressed_by is the last stamp that pressed the pixel itself.
+float stamp_deposit(uint index, ivec2 pixel, vec2 size, uint pressed_by) {
+	Stamp s = stamps[index];
+	if (s.displaced <= 0.0) return 0.0;
+	if (any(lessThan(pixel, s.pixel_start)) || any(greaterThanEqual(pixel, s.pixel_end))) return 0.0;
+	// Snow landing under this or a later stamp is squashed right away.
+	if (pressed_by != NOT_PRESSED && pressed_by >= index) return 0.0;
+	vec2 d = ((vec2(pixel) + 0.5) / size - s.uv_center) / s.radii;
+	float dist = length(d);
+	float distance_to_center = dist * s.metres;
+	if (dist < 0.001 || distance_to_center >= s.metres + rim_width(s.metres)) return 0.0;
+	vec2 center = s.uv_center * size;
+	vec2 ray = d / dist * s.radii * size;
+	float edge;
+	float volume = removed_volume(index, center, ray, s.metres, edge);
+	if (volume <= 0.0) return 0.0;
+	edge = refine_edge(index, center, ray, edge) * s.metres;
+	return s.displaced * rim_height(volume, edge, distance_to_center);
+}
+
+// Atlas pixels per metre, taken from the stamps of this tile.
+vec2 atlas_density(int start, int end, vec2 size) {
+	vec2 density = vec2(1.0);
 	for (int i = start; i < end; ++i) {
 		Stamp s = stamps[words[i]];
-		if (s.metres > 0.0) pixels_per_metre = s.radii * size / s.metres;
+		if (s.metres > 0.0) density = s.radii * size / s.metres;
 	}
+	return density;
+}
+
+// Factor around 1 that breaks a smooth rim into crumbs. Its mean is 1, so the volume stays the same.
+float crumble(ivec2 pixel, vec2 pixels_per_metre) {
 	vec2 place = vec2(pixel) / pixels_per_metre;
-	deposit *= 1.0 + params.roughness * (0.6 * crumbs(place, 7.0, pixels_per_metre.x) + 0.4 * crumbs(place, 16.0, pixels_per_metre.x));
-	float result = clamp(imageLoad(snow_atlas, pixel).r - params.offset, 0.0, 1.0);
-	imageStore(snow_atlas, pixel, vec4(max(result - deposit, 0.0) + params.offset));
+	return 1.0 + params.roughness * (0.6 * crumbs(place, 7.0, pixels_per_metre.x) + 0.4 * crumbs(place, 16.0, pixels_per_metre.x));
+}
+
+// Add up what every stamp of this tile piled up on this pixel, then raise the snow by it.
+void main() {
+	int bin = int(gl_WorkGroupID.z) * 3;
+	int key = words[bin];
+	int start = words[bin + 1];
+	int end = start + words[bin + 2];
+	ivec2 pixel = ivec2(key & 255, key >> 8) * 64 + ivec2(gl_GlobalInvocationID.xy);
+	vec2 size = vec2(imageSize(snow_atlas));
+	uint pressed_by = pressed_at(pixel) >> 16;
+	float deposit = 0.0;
+	for (int i = start; i < end; ++i) {
+		deposit += stamp_deposit(uint(words[i]), pixel, size, pressed_by);
+	}
+	if (deposit <= 0.0) return;
+	deposit *= crumble(pixel, atlas_density(start, end, size));
+	float compression = clamp(imageLoad(snow_atlas, pixel).r - params.offset, 0.0, 1.0);
+	imageStore(snow_atlas, pixel, vec4(max(compression - deposit, 0.0) + params.offset));
 }
