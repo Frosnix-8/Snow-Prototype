@@ -13,8 +13,8 @@ const GRID_AXES: Array[int] = [1, 2, 3, 4, 5, 6, 8, 10, 13, 16, 20, 25, 32, 40, 
 const REGULAR_MORPH_END := 6.0
 ## Metres added to the reach of the near ring, because the leaves only follow the camera after it moved a metre.
 const NEAR_RING_MARGIN := 1.0
-## Share of the first blend range at which the near ring ends. The next blend starts there, so its square must match the
-## 0.49 in [code]regular_morph_uv[/code] of the shader.
+## Share of the first blend range at which the near ring ends. The next blend starts there, so its square must match
+## [code]NEAR_RING_END[/code] in snow.gdshader.
 const NEAR_RING_SHARE := 0.7
 ## Factor on the reach of a leaf that is already split or in the near ring. Raising it holds leaves longer, which avoids
 ## flicker at the borders but keeps more vertices.
