@@ -11,6 +11,7 @@ extends Node3D
 ## [code]res://tests/snow_surface.tscn[/code] of the game for claims about cost.
 ## Pass [code]set:property=value[/code] to change any other property of the field before it is built.
 
+## Scene of a snow field, the same that arenas use.
 const FIELD := preload("../scenes/unified_snow.tscn")
 ## Share of the full two metres that lies there before the stamps.
 const START := 0.7
@@ -23,7 +24,9 @@ const VIEWS: Array[Array] = [
 	["far", Vector3(-2, 5.0, 35), Vector3(3, 0.0, 0)],
 ]
 
+## The field that gets the marks.
 var field: Node3D
+## Command line arguments after the double dash, by name. All of them are optional.
 var arguments: Dictionary[String, String] = {}
 
 ## Build the field, stamp it, then photograph and time each view.
@@ -136,6 +139,7 @@ func _visit_views() -> void:
 				await _photograph(folder.path_join("%s_normals.png" % view[0]), Viewport.DEBUG_DRAW_NORMAL_BUFFER)
 		await _time_view(view[0], int(arguments.get("frames", "240")))
 
+## Let [param frames] frames pass.
 func _wait(frames: int) -> void:
 	for i in frames:
 		await get_tree().process_frame

@@ -3,15 +3,20 @@
 shader_type spatial;
 render_mode depth_draw_opaque, diffuse_lambert_wrap, specular_schlick_ggx; 
 
+// Snow that fell since the last rebase, as a share of max_height. Atlas values include it. Only SnowComputeManager sets
+// it.
 global uniform float snowfall_offset;
 // Slopes written beside mip one. Only the classic surface reads them, see SnowComputeManager.require_slopes.
 uniform sampler2D cached_slopes : filter_linear, repeat_disable;
+// Displayed atlas with its mips: 0 is full snow and 1 is bare ground, plus snowfall_offset.
 uniform sampler2D snow_tex : filter_linear_mipmap_anisotropic, repeat_disable;
+// Not used. Kept because saved materials still assign it.
 uniform sampler2D snow_curve_intensity;
 //height of the snow when at max height.
 uniform float max_height : hint_range(0.0, 2.0, 0.1) = 2.0;
 // Editor lightmap geometry already includes its height and has no gameplay atlas.
 instance uniform float preview_compression = -1.0;
+// Light added for fields without a lightmap, as a share of the surface colour. Higher values brighten the shaded side.
 instance uniform float baked_ambient_fill : hint_range(0.0, 1.0) = 0.0;
 // Leaf center in body-local X/Z metres. Legacy meshes keep their own transforms.
 instance uniform vec2 patch_center = vec2(0.0);
@@ -31,56 +36,87 @@ instance uniform vec2 patch_segments = vec2(64.0);
 instance uniform float morph_levels = 0.0;
 // Legacy root distance, or this patch’s collapse end in metres for negative morph_levels.
 uniform float regular_step = 2.0; // Parent range multiplier from the CPU.
+// Legacy root distance, or this patch’s collapse end in metres for negative morph_levels.
 instance uniform float root_distance = 1.0;
 // Detail repeats per atlas UV unit, zero selects the original tile mapping.
 instance uniform vec2 detail_repeats = vec2(0.0);
+// Corner of this mesh in the atlas, in UV.
 instance uniform vec2 UV_local_coordinates = vec2(0.0,0.0);
 // Zero is the finest ring of the tree and -1 the finer ring around the camera.
 instance uniform int lod_level : hint_range(-1, 6, 1) = 0;
 // = 128 / 2048
 uniform float tile_scale = 0.0625 ;
+// Light the shape of the snow. Off keeps the flat normal of the mesh, for comparison.
 uniform bool update_normal_on_vertex_displace = true;
 
 
 group_uniforms normal_blur;
+// Half width in texels over which the classic surface measures its slope. Higher values give softer, rounder marks.
 uniform float normal_blur_radius : hint_range(1.0, 6.0, 0.1) = 2.0;
-uniform int blur_quality : hint_range(1, 4, 1) = 2; // taps per axis = 2*quality+1
+// Samples of the vertex blur: 2 * quality + 1 per axis. Higher values are smoother and cost more.
+uniform int blur_quality : hint_range(1, 4, 1) = 2;
+// Measure slopes at the vertices instead of the pixels. Cheaper, but blurry where the mesh is coarse. Classic surface
+// only.
 uniform bool use_vertex_normals = false;
 group_uniforms detail;
+// Repeating normal map of the fine snow texture. Only red and green are read.
 uniform sampler2D detail_normal_tex : hint_normal, filter_linear_mipmap_anisotropic, repeat_enable;
+// Repeating colour of the fine snow texture.
 uniform sampler2D detail_albedo_tex : source_color, filter_linear_mipmap_anisotropic, repeat_enable;
+// Repeats of both detail textures. Higher values give finer detail that repeats more visibly.
 uniform float detail_scale : hint_range(0.1, 32.0, 0.1) = 8.0;
+// Depth of the fine detail in the lighting. 0 leaves the snow smooth, higher values make it rougher.
 uniform float detail_normal_strength : hint_range(0.0, 2.0, 0.05) = 0.5;
+// Contrast of the fine detail in the colour. 0 removes it.
 uniform float detail_albedo_strength : hint_range(0.0, 1.0, 0.05) = 0.3;
+// Darkens surfaces that face the ground, which only tilted detail does. Higher values darken more, 0 turns it off.
 uniform float detail_downward_darkening : hint_range(0.0, 5.0, 0.1) = 0.2;
 group_uniforms crystals;
+// Sparkle of pressed snow. Lower values give fewer, weaker crystals and less of the smoother sheen of pressed snow.
 uniform float crystal_strength : hint_range(0.0, 1.0) = 1.0;
 group_uniforms fresh_snow;
 // Roughness of even snow, for a soft sheen. 1 turns the sheen off. Uneven snow is always at 1.
 uniform float fresh_roughness : hint_range(0.4, 1.0, 0.01) = 0.72;
 group_uniforms stylized_ice;
+// Colour of deep, untouched snow.
 uniform vec3 ice_deep_color : source_color = vec3(0.05, 0.25, 0.65);
+// Colour of thin, pressed snow.
 uniform vec3 ice_shallow_color : source_color = vec3(0.85, 0.95, 1.0);
+// How early snow takes the shallow colour while it is pressed. Higher values change it sooner.
 uniform float ice_tint_power : hint_range(0.5, 4.0, 0.1) = 1.5;
+// Colour of the light that seems to come from inside the snow.
 uniform vec3 ice_glow_color : source_color = vec3(0.4, 0.75, 1.0);
+// Not used. Kept because saved materials still assign it.
 uniform float minimum_glow_strength : hint_range(0.0, 1.0, 0.001) = 0.2;
+// Brightness of the glow. 0 turns it off.
 uniform float ice_glow_strength : hint_range(0.0, 3.0, 0.001) = 1.0;
+// How quickly the glow fades below the height of the snow around. Higher values make marks darker. 4 has a cheaper
+// path.
 uniform float glow_contrast : hint_range(1.0, 8.0, 0.1) = 4.0;
+// Share of the glow lost where the surface faces the camera. 0 keeps all of it.
 uniform float emission_reduction_intensity : hint_range(0.0, 1.0, 0.01) = 0.2;
+// How narrow that loss is. Higher values limit it to surfaces seen straight on.
 uniform float emission_reduction_sharpness : hint_range(0.1, 12.0, 0.1) = 3.0;
+// Snow thinner than this share of max_height glows less, down to none on bare ground.
 uniform float glow_min_depth : hint_range(0.0, 0.3, 0.01) = 0.05;
+// Atlas mip that gives the height of the snow around. Higher values compare with a wider area. 6 has a cheaper path.
 uniform float glow_average_mip : hint_range(0.0, 6.0, 1.0) = 4.0;
 group_uniforms prototype;
 // Local shader experiments. All switches default to the shipped paths.
 uniform bool prototype_fast_clamp = false;
+// Fade crystals between 8 and 16 metres from the camera.
 uniform bool fade_distant_crystals = false;
+// Skip the coarse grid where a vertex is too close to blend yet. Same picture.
 uniform bool prototype_fast_morph = false;
+// Take slopes from 4 samples instead of 8. Cheaper, but diagonal edges look rougher.
 uniform bool prototype_four_tap_normal = false;
 // Bilinear cross-axis smoothing of the four pairs in a Sobel-like stencil.
 uniform bool prototype_box_gradient = false;
 // Reconstruct atlas slopes at grid vertices and interpolate across triangles.
 uniform bool prototype_smooth_vertex_normal = false;
+// Take slopes from a coarser mip at a distance, to calm shimmer.
 uniform bool prototype_filtered_slope = false;
+// Read the average height with 1 sample instead of 4. reduced_detail of SnowSurface turns it on.
 uniform bool prototype_single_tap_averages = false;
 // Take the vertex normals of the classic surface from cached_slopes.
 uniform bool use_cached_slopes = false;
@@ -88,9 +124,11 @@ uniform bool use_cached_slopes = false;
 // Optimized fields turn it on.
 uniform bool fade_by_pixel_size = false;
 group_uniforms debug;
+// Pass half the glow through the lighting, so that it dims in the dark. Off emits all of it.
 uniform bool light_driven_ice_glow = false;
 group_uniforms;
 
+// Direction the snow rises in, in local space. The same for the whole mesh.
 varying flat vec3 displacement_up;
 
 // Rebuild a smooth surface at the density of the mesh and of the screen. Off keeps the plain bilinear heights
@@ -101,7 +139,9 @@ uniform bool smooth_surface = false;
 
 // Zero means the surface needs dynamic clamping (legacy or small atlas region).
 uniform vec4 atlas_bounds_0 = vec4(0.0);
+// The same for mip 3, which the relief reads.
 uniform vec4 atlas_bounds_3 = vec4(0.0);
+// The same for mip 6, which the glow reads.
 uniform vec4 atlas_bounds_6 = vec4(0.0);
 
 // Limit the filter footprint to the reserved rectangle at each sampled mip.
@@ -140,13 +180,13 @@ float stored_depth(vec2 uv, float mip) {
 	return textureLod(snow_tex, clamp(uv, lo, hi), level).r;
 }
 
-// Samples the heightmap at a UV and returns world-space-scale height,
-// using the same black=snow/white=compressed convention as everywhere else.
+// Compression at a UV without the snowfall offset: 0 is full snow and 1 is bare ground.
 float snow_depth(vec2 uv, float mip) {
 	float stored = stored_depth(uv, mip);
 	return preview_compression >= 0.0 ? stored : clamp(stored - snowfall_offset, 0.0, 1.0);
 }
 
+// Snow height in metres at full resolution, with bilinear filtering.
 float sample_snow_height(vec2 uv) {
 	return (1.0 - clamp(snow_depth(uv, 0.0), 0.0, 1.0)) * max_height;
 }
@@ -178,8 +218,7 @@ vec2 snow_height_gradient(vec2 uv, float texel_size, vec2 metres_per_uv) {
 	return vec2(rise_x, rise_y) / (2.0 * texel_size * metres_per_uv);
 }
 
-// Sobel gradient in atlas space. Each axis averages three parallel
-// differences with weights 1:2:1, sharing the four corner samples.
+// Snow height in metres at a mip, for the slopes of the classic surface.
 float slope_height(vec2 uv, float mip) {
 	return (1.0 - clamp(snow_depth(uv, mip), 0.0, 1.0)) * max_height;
 }
@@ -197,6 +236,9 @@ vec2 box_snow_gradient(vec2 uv, vec2 step_uv, vec2 metres_per_uv, float mip) {
 		(2.0 * step_uv * metres_per_uv);
 }
 
+// Slope of the classic surface at a pixel, as rise per metre along local X and Z.
+// A Sobel gradient in atlas space: each axis averages three parallel differences with weights 1:2:1 and shares the
+// corners.
 vec2 fragment_height_gradient(vec2 uv) {
 	vec2 texels = vec2(textureSize(snow_tex, 0));
 	vec2 metres_per_uv = patch_extent.x > 0.0 ? leaf_size / patch_extent : vec2(6.0 / tile_scale);

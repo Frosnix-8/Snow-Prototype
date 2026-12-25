@@ -25,12 +25,15 @@ const TREE_UPDATE_INTERVAL := 6
 
 ## Camera and view direction of the last partition.
 var lod_camera: Camera3D
+## View direction of the last partition. A large enough turn builds a new one for irregular grids.
 var lod_view := Vector3.ZERO
 ## Splits collected for the next partition, see [member split_rects].
 var next_split_rects: Dictionary[Rect2, bool] = {}
 ## Settings applied by the last update, to notice changes.
 var last_regular_morph := false
+## Value of fade_distant_crystals that the material has now.
 var last_crystal_fade := false
+## Intervals per leaf edge of the regular grids. 0 for irregular grids and -1 before the first update.
 var previous_regular_intervals := -1
 ## Whether the classic surface takes its vertex normals from the slope cache. The smooth surface does not need them.
 var reads_slopes := false

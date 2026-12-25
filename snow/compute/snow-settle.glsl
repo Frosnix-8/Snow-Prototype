@@ -7,8 +7,10 @@
 // slope each pixel can hold. Pass 1 exchanges snow between pixels one stride apart. Both ends of a pair compute the
 // same flow from the same copies, so nothing is lost except the compacted share of the slide.
 
+// One dispatch layer is one 64 x 64 tile of the atlas, in 8 x 8 groups.
 layout(local_size_x = 8, local_size_y = 8) in;
 
+// Compression of the snow plus params.offset, from 0 (full) to 1 (bare).
 layout(r32f, binding = 0) uniform image2D snow_atlas;
 // Two words per tile: coordinates in the low 16 bits with the field index above them, then the step of the last edit.
 layout(binding = 1, std430) restrict readonly buffer TileList { int tiles[]; };
@@ -17,10 +19,12 @@ layout(binding = 2, std430) restrict buffer TileTable { int table[]; };
 // Height in the upper 20 bits, strength of the snow in the lower 12.
 layout(binding = 3, std430) restrict buffer Copy { uint copies[]; };
 
+// A snow field in the atlas. Snow never slides across its border.
 struct Field {
 	ivec4 rect; // first pixel and exclusive end
 	vec4 scale; // pixels per metre in XY
 };
+// Fields by the index that a tile carries above its coordinates.
 layout(binding = 4, std430) restrict readonly buffer Fields { Field fields[]; };
 
 // Step in which snow last moved, per atlas tile.
@@ -35,6 +39,7 @@ shared float heights[64];
 shared uint loose[16];
 shared uint ridges[16];
 
+// Keep the order and size in sync with SnowComputeManager._settle_snow. Values come from snow_physics.gd.
 layout(push_constant) uniform Params {
 	float offset;
 	float stride; // metres
@@ -52,20 +57,26 @@ layout(push_constant) uniform Params {
 
 // Steps without motion before a tile sleeps, two rounds of all strides. Motion is metres per step.
 const int SLEEP_AFTER = 8;
+// Metres of change in one step that count as motion. Raising it puts tiles to sleep sooner and can stop slow slides
+// early.
 const float MOTION = 0.0003;
 // Snow slides along eight directions. They turn within their 45 degrees from round to round, or the walls of round
 // craters would end up with eight flat sides.
 const float TURNS[4] = float[](0.0, 0.3927, 0.19635, 0.58905);
+// Directions of the exchange in atlas pixels: along X, along Y and both diagonals.
 const ivec2 AXES[4] = ivec2[](ivec2(1, 0), ivec2(0, 1), ivec2(1, 1), ivec2(1, -1));
 
+// Snow height in metres at a pixel.
 float height_at(ivec2 p) {
 	return (1.0 - clamp(imageLoad(snow_atlas, p).r - params.offset, 0.0, 1.0)) * params.full_height;
 }
 
+// True within a rectangle of first pixel and exclusive end.
 bool inside(ivec2 p, ivec4 rect) {
 	return all(greaterThanEqual(p, rect.xy)) && all(lessThan(p, rect.zw));
 }
 
+// Distance between exchanging pixels in this step, in pixels. At least one, so the last stride reaches the neighbours.
 vec2 stride_of(Field field) {
 	return max(params.stride * field.scale.xy, vec2(1.0));
 }
@@ -79,6 +90,7 @@ ivec2 offset_of(int n, vec2 stride) {
 	return ivec2(round(direction * stride)) * ((n & 1) == 0 ? 1 : -1);
 }
 
+// Position of the tile of a pixel in the list of this step, or -1 when it is not settling.
 int slot_of(ivec2 p) {
 	return table[(p.y >> 6) * (imageSize(snow_atlas).x >> 6) + (p.x >> 6)];
 }
@@ -143,6 +155,7 @@ bool is_awake(ivec2 tile, int last) {
 	return int(params.step) - last <= SLEEP_AFTER;
 }
 
+// Run the pass that params.mode asks for on one pixel. See the top of the file for the order of the passes.
 void main() {
 	int tile = tiles[gl_WorkGroupID.z * 2u];
 	int place = ((tile >> 8) & 255) * (imageSize(snow_atlas).x >> 6) + (tile & 255);

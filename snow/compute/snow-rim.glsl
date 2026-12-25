@@ -6,8 +6,10 @@
 // takes its part of it. The rim profile integrates to one along the ray, so the rim holds the displaced share of
 // the removed volume whatever the shape of the pit. Nothing removed means nothing piled up.
 
+// One dispatch layer is one 64 x 64 tile of the atlas, in 8 x 8 groups.
 layout(local_size_x = 8, local_size_y = 8) in;
 
+// Compression of the snow plus params.offset, from 0 (full) to 1 (bare).
 layout(r32f, binding = 0) uniform image2D snow_atlas;
 
 // Same record as in snow-stamp.glsl.
@@ -22,12 +24,17 @@ struct Stamp {
 	float displaced;
 };
 
+// Stamps of this frame in the order they were requested.
 layout(binding = 1, std430) restrict readonly buffer StampBuffer { Stamp stamps[]; };
+// Three words per tile (key, first index, count), then the stamp indices they point to.
 layout(binding = 2, std430) restrict readonly buffer BinBuffer { int words[]; };
+// What snow-stamp.glsl removed: index of the last stamp in the upper 16 bits (0xFFFF for none), metres as a half float
+// below.
 layout(binding = 3, std430) restrict readonly buffer Pressed { uint pressed[]; };
 // Bin index of every atlas tile, or -1.
 layout(binding = 4, std430) restrict readonly buffer TileTable { int table[]; };
 
+// Keep the order and size in sync with SnowComputeManager._apply_pending_stamps. Values come from snow_physics.gd.
 layout(push_constant) uniform Params {
 	float offset;
 	float rim_width; // relative to the pressed radius
@@ -39,12 +46,15 @@ layout(push_constant) uniform Params {
 	float unused_c;
 } params;
 
+// Width of the rim in metres for a pressed radius in metres. Same rule as rim_width in snow_physics.gd.
 float rim_width(float radius) {
 	return clamp(params.rim_width * radius, params.rim_min_width, params.rim_max_width);
 }
 
+// Samples along a ray through a stamp. More give a smoother rim and cost more.
 const int SAMPLES = 24;
 
+// Record of the pressed buffer at a pixel. Pixels off the atlas or in tiles without a stamp count as not pressed.
 uint pressed_at(ivec2 pixel) {
 	ivec2 size = imageSize(snow_atlas);
 	if (any(lessThan(pixel, ivec2(0))) || any(greaterThanEqual(pixel, size))) return 0xFFFF0000u;
@@ -53,12 +63,14 @@ uint pressed_at(ivec2 pixel) {
 	return pressed[slot * 4096 + (pixel.y & 63) * 64 + (pixel.x & 63)];
 }
 
+// Pseudorandom value from 0 to 1 for a point.
 float hash(vec2 p) {
 	vec3 q = fract(vec3(p.xyx) * 0.1031);
 	q += dot(q, q.yzx + 33.33);
 	return fract((q.x + q.y) * q.z);
 }
 
+// Smooth noise from -1 to 1 with one feature per unit.
 float noise(vec2 p) {
 	vec2 cell = floor(p);
 	vec2 f = smoothstep(0.0, 1.0, p - cell);
@@ -71,6 +83,7 @@ float crumbs(vec2 place, float frequency, float pixels_per_metre) {
 	return noise(place * frequency) * smoothstep(1.0, 5.0, pixels_per_metre / frequency);
 }
 
+// Add up what every stamp of this tile pushed onto this pixel, then raise the snow by it.
 void main() {
 	int header = int(gl_WorkGroupID.z) * 3;
 	int key = words[header];

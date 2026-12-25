@@ -61,9 +61,13 @@ var grid_library: GridLibrary
 var adaptive_distance_settings := Vector3.ZERO
 ## Camera state the irregular grids were last computed for.
 var adaptive_camera_transform := Transform3D()
+## Projection of the camera for the last irregular grids.
 var adaptive_projection := Projection()
+## 3D resolution scale for the last irregular grids. -1 before the first ones.
 var adaptive_scale := -1.0
+## Viewport size in pixels for the last irregular grids.
 var adaptive_viewport_size := Vector2.ZERO
+## Planes of the camera frustum, to give leaves outside the view a coarse grid.
 var adaptive_frustum: Array[Plane] = []
 ## Any point inside the frustum, to tell which side of each plane is visible.
 var adaptive_frustum_inside := Vector3.ZERO
