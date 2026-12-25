@@ -7,17 +7,24 @@ extends Node
 
 ## Print the atlas resolution at startup.
 @export var debug_print := false
+## Rendering device of the game. Null in headless runs, where the atlas does not exist and only the collision has snow.
 var rd : RenderingDevice
 
 # --- DYNAMIC PATH REFACTOR ---
 # Defined as uninitialized properties to prevent static compilation path errors on macOS
+## Compute shader that presses and refills snow, snow-stamp.glsl.
 var ATLAS_SHADER : RDShaderFile
+## Compute shader that eases the displayed snow towards the atlas, snow-stamp-smooth.glsl.
 var SMOOTH_SHADER : RDShaderFile
 ## Optional half-resolution slope cache, populated alongside mip one only. Built by [method require_slopes].
 var slope_texture := Texture2DRD.new()
+## Compiled snow-slopes.glsl. Invalid until [method require_slopes].
 var slope_shader := RID()
+## Pipeline of [member slope_shader]. While valid, it replaces the reduction of the first mip.
 var slope_pipeline := RID()
+## Compute shader that halves the displayed snow for each mip, snow-mipmap.glsl.
 var MIPMAP_SHADER : RDShaderFile
+## Compute shader of the unused noise map, snow-noise-generation.glsl.
 var NOISE_SHADER_DEPRACATED : RDShaderFile
 # ------------------------------
 
@@ -30,34 +37,53 @@ var displayed_atlas_texture : RID
 ## Created once and never replaced, so materials holding it stay valid.
 var displayed_atlas_texture_wrapper : Texture2DRD = Texture2DRD.new()
 
+## Compiled [member ATLAS_SHADER].
 var shader : RID
+## Pipeline of the stamp pass.
 var pipeline : RID
+## Compiled [member SMOOTH_SHADER].
 var smoothing_shader : RID
+## Pipeline of the smoothing pass.
 var smoothing_pipeline : RID
+## Source atlas, displayed atlas and tile list for the smoothing pass.
 var smoothing_uniform_set : RID
 
+## Compiled [member NOISE_SHADER_DEPRACATED]. Weather is uniform, so nothing in the game asks for noise.
 var noise_shader: RID
+## Pipeline of the noise pass.
 var noise_pipeline: RID
+## Noise texture. Invalid until [method generate_noise_map] is called.
 var noise_image_rd: RID
+## Binds [member noise_image_rd] to the noise pass.
 var noise_uniform_set: RID
-var noise_texture_rd: Texture2DRD # bridged texture for sampling in snow.gdshader
+## Bridge to [member noise_image_rd] for materials. The snow shader does not read it.
+var noise_texture_rd: Texture2DRD
+## Seed of the last noise map.
 var current_seed: int = 0
+## Spatial frequency of the last noise map, per atlas pixel. Higher values give smaller patches.
 var current_frequency: float = 0.001
+## True once a noise map was requested.
 var noise_ready : bool = false
 
 ## Both GPU atlases encode compression + snowfall_offset. Physics owns its own weather.
 var snowfall_offset := 0.0
+## True while snow falls and every surface rises. [SnowSurfaceManager] switches it.
 var ambient_accumulation_enabled: bool = false
-var ambient_accumulation_rate: float = 0.001 # per tick, tune to taste
+## Rise in shares of the maximum height per second. Raising it fills marks sooner. [SnowSurfaceManager] sets it.
+var ambient_accumulation_rate: float = 0.001
 
+## Compiled [member MIPMAP_SHADER].
 var mipmap_shader : RID
+## Pipeline of the mip reduction.
 var mipmap_pipeline : RID
+## One view per mip of [member displayed_atlas_texture], because a compute pass writes a single mip.
 var displayed_mip_views : Array[RID] = []
 ## mip_uniform_sets[i] downsamples mip i into mip i + 1. Built once, since the views never change.
 var mip_uniform_sets : Array[RID] = []
 
 ## Square atlas side in pixels. Set snow/atlas_resolution before startup (2048 or 4096).
 var atlas_resolution: int = 4096 if ProjectSettings.get_setting("snow/atlas_resolution", 2048) == 4096 else 2048
+## Mips of the displayed atlas, including the full size. The snow shader reads up to mip 6.
 const MIP_LEVELS : int = 7
 ## Compression uses max blending.
 const OP_MAX_COMPRESS : int = 0
@@ -71,15 +97,25 @@ const SETTLE_FRAMES : int = 3
 const REGION_SIDE := 1 << (MIP_LEVELS - 1)
 ## Tile keys encode x | (y << 8). Bit 16 requests an exact final half-float conversion.
 const EXACT := 1 << 16
+## Display updates left for each changed tile, by tile key. The last one converts exactly.
 var tile_life: Dictionary[int, int] = {}
+## Keys of the tiles that the current smoothing and mip passes work on.
 var tile_buffer: RID
+## Packed stamps of the current frame, 48 bytes each. See [method _pack_stamps].
 var stamp_buffer: RID
+## Which stamps touch which tile. Three words per tile (key, first index, count), then the indices.
 var bin_buffer: RID
+## Bindings of the stamp pass. Invalid after one of its buffers grew, until the next stamp.
 var stamp_set: RID
+## Size of [member stamp_buffer] in bytes. It only grows.
 var stamp_capacity := 0
+## Size of [member bin_buffer] in bytes. It only grows.
 var bin_capacity := 0
+## Tiles that the smoothing and mip passes work on this frame.
 var active_tiles := 0
+## True when this frame updates the whole atlas instead of a list of tiles.
 var full_pass := false
+## True when a full pass copies the target exactly instead of easing towards it.
 var exact_pass := false
 
 ## How displaced snow moves, shared with the collision workers.
@@ -101,27 +137,39 @@ const RIM_ROUGHNESS := 0.45
 
 ## False leaves the plain press-down behavior. Set by the snow/physical_snow project setting.
 var physical := Physics.is_enabled()
+## Compiled snow-rim.glsl, which piles up displaced snow.
 var rim_shader := RID()
+## Pipeline of the rim pass.
 var rim_pipeline := RID()
+## Bindings of the rim pass. Dropped together with [member stamp_set].
 var rim_set := RID()
+## Compiled snow-settle.glsl, which lets steep snow slide.
 var settle_shader := RID()
+## Pipeline of the settling pass.
 var settle_pipeline := RID()
+## Bindings of the settling pass. Invalid after [member scratch_buffer] grew, until the next step.
 var settle_set := RID()
 ## One word per pixel of each working tile. The rim and settling passes take turns using it.
 var scratch_buffer := RID()
+## Tiles that fit into [member scratch_buffer]. It only grows, up to [constant PHYSICS_TILES].
 var scratch_tiles := 0
 ## Maps every atlas tile to its position in the list being processed, or -1.
 var table_buffer := RID()
+## Tiles of the current settling step, two words each: the key, then the step of the last edit.
 var settle_buffer := RID()
+## Pixel rectangle and pixels per metre of each settling field, 32 bytes each.
 var field_buffer := RID()
 ## Settling step in which each atlas tile last moved. Written and read by the shader, which skips resting tiles.
 var motion_buffer := RID()
+## One word per group of 8 × 8 pixels. The settling pass marks the groups that hold steep snow and skips the others.
 var steep_buffer := RID()
 ## Remaining steps of each settling tile. Keys are the tile coordinates with the field index above bit 16.
 var settling: Dictionary[int, int] = {}
 ## Pixel rectangle of each settling field and its index in the field buffer.
 var settling_fields: Dictionary[Rect2i, int] = {}
+## Settling steps that are due. Kept below two, so a slow frame cannot cause a burst of steps.
 var settle_clock := 0.0
+## Settling steps since the start. It also picks the distance and the directions of a step.
 var settle_step := 0
 
 ## Reference path for profiling and comparing the previous global settling behavior.
@@ -130,6 +178,7 @@ var regional_updates := true
 ## Ordered writes drained into one storage buffer each active frame.
 ## Protect stamp submissions from worker threads while the renderer takes a batch.
 var _stamps_mutex := Mutex.new()
+## Stamps requested since the last frame, in order. Lock [member _stamps_mutex] before touching it.
 var pending_stamps: Array[Dictionary] = []
 ## Remaining display updates including the final exact conversion.
 var settle_frames_left : int = 0
@@ -180,6 +229,8 @@ func _storage(binding: int, handle: RID) -> RDUniform:
 	u.add_id(handle)
 	return u
 
+## Compile the passes and create the textures and buffers. The noise texture and the slope cache wait until something
+## asks for them.
 func _ready() -> void:
 	var base_dir : String = get_script().resource_path.get_base_dir()
 

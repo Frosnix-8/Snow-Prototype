@@ -13,6 +13,12 @@ const GRID_AXES: Array[int] = [1, 2, 3, 4, 5, 6, 8, 10, 13, 16, 20, 25, 32, 40, 
 const REGULAR_MORPH_END := 6.0
 ## Metres added to the reach of the near ring, because the leaves only follow the camera after it moved a metre.
 const NEAR_RING_MARGIN := 1.0
+## Share of the first blend range at which the near ring ends. The next blend starts there, so its square must match the
+## 0.49 in [code]regular_morph_uv[/code] of the shader.
+const NEAR_RING_SHARE := 0.7
+## Factor on the reach of a leaf that is already split or in the near ring. Raising it holds leaves longer, which avoids
+## flicker at the borders but keeps more vertices.
+const HOLD_REACH := 1.12
 
 ## Positive enables resident grids. Only experimental irregular LOD uses this
 ## as a strict screen target. Zero keeps the fixed planes and grazing curve.
@@ -61,9 +67,13 @@ var grid_library: GridLibrary
 var adaptive_distance_settings := Vector3.ZERO
 ## Camera state the irregular grids were last computed for.
 var adaptive_camera_transform := Transform3D()
+## Projection of the camera for the last irregular grids.
 var adaptive_projection := Projection()
+## 3D resolution scale for the last irregular grids. -1 before the first ones.
 var adaptive_scale := -1.0
+## Viewport size in pixels for the last irregular grids.
 var adaptive_viewport_size := Vector2.ZERO
+## Planes of the camera frustum, to give leaves outside the view a coarse grid.
 var adaptive_frustum: Array[Plane] = []
 ## Any point inside the frustum, to tell which side of each plane is visible.
 var adaptive_frustum_inside := Vector3.ZERO
@@ -139,14 +149,14 @@ func _regular_grid(level: int, near := false) -> Vector2i:
 ## Distance in metres at which the near ring has blended into the finest leaves. The next blend starts right there,
 ## see [code]regular_morph_uv[/code] in the shader.
 func _near_ring_end() -> float:
-	return regular_ranges[0] * 0.7
+	return regular_ranges[0] * NEAR_RING_SHARE
 
 ## Whether a finest leaf belongs to the near ring at this squared distance in metres. [param inside] tells whether it
 ## did before, which holds it a little longer.
 func _in_near_ring(distance_sq: float, inside: bool) -> bool:
 	if not fine_near_grid:
 		return false
-	var reach := (_near_ring_end() + NEAR_RING_MARGIN) * (1.12 if inside else 1.0)
+	var reach := (_near_ring_end() + NEAR_RING_MARGIN) * (HOLD_REACH if inside else 1.0)
 	return distance_sq < reach * reach
 
 ## Tell the shader whether a finest leaf starts blending one ring earlier.

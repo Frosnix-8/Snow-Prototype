@@ -121,6 +121,14 @@ func prioritize_scoop(_world_point: Vector3) -> void:
 	pass
 
 #endregion
+#region Appearance
+
+## Show the icy sheen of untouched snow with this strength, from 0 to 1. Set [member SnowSurfaceManager.fresh_coat]
+## instead of calling this. Surfaces without the sheen ignore it.
+func show_fresh_coat(_strength: float) -> void:
+	pass
+
+#endregion
 #region Shape and coordinates
 
 ## Half the horizontal size in metres, for radius queries.
