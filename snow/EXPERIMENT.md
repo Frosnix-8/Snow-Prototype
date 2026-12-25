@@ -180,7 +180,6 @@ Each peer presses its own snow from the same events. Measured on 2026-12-25 with
 - Trails and footprints follow each peer's own smoothed position of the player, so their edges shift by up to about one cell. In pressed cells the mean difference is about 5.5 cm for plain and 3 to 4.5 cm for physical snow, with single edge cells up to 99 and 54 cm.
 - Differences stay the same for 20 seconds after the last mark. They neither settle nor grow without new marks. Frame rate does not cause them.
 - The visible atlas differs by about 2 cm at the 99th percentile between 60 and 240 FPS with physical snow, no more than between 60 and 61 FPS. Plain snow ends up identical.
-- Known mismatch in the game: remote players always press the walking trail, even when they crouch. A crawler's trail is therefore about 23 cm shallower, and narrower, on the other peers. See `_move_non_authority` in `Player/PlayerPrimaryScript.gd`.
 
 ## Regional display updates
 
