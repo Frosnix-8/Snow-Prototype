@@ -30,6 +30,21 @@ const NO_CONTACT_HEIGHT := -999.0
 static var shadow_quality := 3
 ## Mesh density from 0 to 2. It never affects the atlas or the collision grid. Set by the graphics menu.
 static var mesh_quality := 2
+## How the snow is drawn, see [member surface_detail]. The values match the order of the graphics menu.
+enum SurfaceDetail {
+	## The smooth surface with one finer ring of vertices around the camera, for rounder outlines up close.
+	FINE,
+	## Heights and slopes rebuilt between the texels of the atlas, shaded for every pixel.
+	SMOOTH,
+	## Plain bilinear heights with normals per vertex. The cheapest, but stamps show single texels.
+	CLASSIC,
+}
+## Set by the graphics menu. Optimized fields follow it within a few physics ticks. Never affects the atlas or collision.
+static var surface_detail := SurfaceDetail.FINE
+## Draw the smooth surface with half the vertices of FINE and simpler averages for crystals and glow. FINE and SMOOTH then
+## look the same. The graphics menu sets it from Experimental Optimizations, because outlines become coarser. CLASSIC
+## ignores it.
+static var reduced_detail := false
 
 @export_category("Debug")
 ## Print mesh density and update messages for this surface.

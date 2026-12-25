@@ -73,10 +73,18 @@ The atlas and the mesh never have the same density. In Arena 2 a texel covers 4.
 
 - **Shape:** `smooth_snow` takes four bilinear reads one mip texel apart, which add up to a quadratic B-spline. The same reads give its exact slope, so light always matches the shape.
 - **Vertices** read the mip that matches their spacing. `vertex_spacing` derives it from the camera distance alone, so leaves of different density agree along their seams.
-- **Pixels** read the mip that matches their own size and take their normals from the slope. The slope cache of the older surface is only created when `smooth_surface` is off.
+- **Pixels** read the mip that matches their own size and take their normals from the slope. The slope cache of the older surface is only created when a field uses `CLASSIC`.
 - **Near ring:** `fine_near_grid` doubles the intervals of the finest leaves within about 5 m of the camera. It uses resident grids and never changes the atlas or the collision.
 
-Both are properties of `unified_snow_density.gd` and can change while the game runs. `fine_near_grid = false` is the cheaper choice: shading stays smooth, but nearby lips and footprints get more angular outlines.
+`SnowSurface.surface_detail` chooses between them and can change while the game runs:
+
+| Value | Filter | Near ring |
+| --- | --- | --- |
+| `FINE`, the default | Yes | Yes |
+| `SMOOTH`, the cheaper choice | Yes | No |
+| `CLASSIC`, the older surface | No | No |
+
+`SnowSurface.reduced_detail` halves the intervals of every leaf and adds the near ring, so the closest metres have the spacing of `SMOOTH` and the rest half of it. It also reads one sample instead of four for the averages behind crystals and glow.
 
 In physical snow, `snow-settle.glsl` turns its eight slide directions from round to round so that round craters keep round walls. `snow-rim.glsl` fades out noise too fine for the atlas.
 
@@ -163,6 +171,16 @@ Repeating this workload with 16 and 64 cells per side favored **64** for the def
 | 64 | 36 | 2.70 ms | 1.59 ms | 0.288 ms | 0.014 ms |
 
 Legacy weather publication took 0.319 ms. Smaller chunks reduce work per local edit but increase shape count. Staggering shape uploads would need a way to keep shared edges synchronized. At 4K a full pass covers four times the pixels of 2K. Local updates now use the regional path below.
+
+## Agreement between peers
+
+Each peer presses its own snow from the same events. Measured on 2026-12-25 with a headless host and guest on one machine, at 60 and 240 FPS both ways round, with 60 and 60 as the control:
+
+- Marks sent with exact numbers (scoops, kicks, Diggerball paths) leave identical plain snow. Physical snow differs by 0 to 2.1 cm at the 95th percentile, and by up to 27 cm in a few isolated 25 cm cells.
+- Trails and footprints follow each peer's own smoothed position of the player, so their edges shift by up to about one cell. In pressed cells the mean difference is about 5.5 cm for plain and 3 to 4.5 cm for physical snow, with single edge cells up to 99 and 54 cm.
+- Differences stay the same for 20 seconds after the last mark. They neither settle nor grow without new marks. Frame rate does not cause them.
+- The visible atlas differs by about 2 cm at the 99th percentile between 60 and 240 FPS with physical snow, no more than between 60 and 61 FPS. Plain snow ends up identical.
+- Known mismatch in the game: remote players always press the walking trail, even when they crouch. A crawler's trail is therefore about 23 cm shallower, and narrower, on the other peers. See `_move_non_authority` in `Player/PlayerPrimaryScript.gd`.
 
 ## Regional display updates
 

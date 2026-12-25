@@ -4,9 +4,8 @@ shader_type spatial;
 render_mode depth_draw_opaque, diffuse_lambert_wrap, specular_schlick_ggx; 
 
 global uniform float snowfall_offset;
-#ifdef TEST_CACHE
+// Slopes written beside mip one. Only the classic surface reads them, see SnowComputeManager.require_slopes.
 uniform sampler2D cached_slopes : filter_linear, repeat_disable;
-#endif
 uniform sampler2D snow_tex : filter_linear_mipmap_anisotropic, repeat_disable;
 uniform sampler2D snow_curve_intensity;
 //height of the snow when at max height.
@@ -80,6 +79,11 @@ uniform bool prototype_box_gradient = false;
 uniform bool prototype_smooth_vertex_normal = false;
 uniform bool prototype_filtered_slope = false;
 uniform bool prototype_single_tap_averages = false;
+// Take the vertex normals of the classic surface from cached_slopes.
+uniform bool use_cached_slopes = false;
+// Fade crystals and the valley glow once they are smaller than a pixel, and skip their averages there.
+// Optimized fields turn it on.
+uniform bool fade_by_pixel_size = false;
 group_uniforms debug;
 uniform bool light_driven_ice_glow = false;
 group_uniforms;
@@ -87,7 +91,7 @@ group_uniforms;
 varying flat vec3 displacement_up;
 
 // Rebuild a smooth surface at the density of the mesh and of the screen. Off keeps the plain bilinear heights
-// with their separate normals. UnifiedSnow sets it from its own property of the same name.
+// with their separate normals. UnifiedSnow sets it from SnowSurface.surface_detail.
 uniform bool smooth_surface = false;
 #include "res://addons/dynamic-interactible-snow/snow/shaders/snow_surface.gdshaderinc"
 
@@ -392,16 +396,17 @@ void vertex() {
 		vec2 metres_per_uv = patch_extent.x > 0.0 ? leaf_size / patch_extent : vec2(6.0 / tile_scale);
 		// A shared atlas-space radius keeps equal positions equal across patch LODs.
 		vec2 step_uv = 2.0 * normal_blur_radius / vec2(textureSize(snow_tex, 0));
-#ifdef TEST_CACHE
-		// Invert compression into height. Avoid sampling adjacent atlas allocations.
-		vec2 pad = 0.5 / vec2(textureSize(snow_tex, 0));
-		vec2 coord = clamp(UV_local, atlas_bounds_0.xy + pad, atlas_bounds_0.zw - pad);
-		vec2 slope = -textureLod(cached_slopes, coord, 0.0).rg * max_height * vec2(textureSize(snow_tex, 0)) / metres_per_uv;
-#else
-		vec2 slope = prototype_smooth_vertex_normal
-			? box_snow_gradient(UV_local, step_uv, metres_per_uv, 0.0)
-			: snow_height_gradient(UV_local, texel_size, metres_per_uv);
-#endif
+		vec2 slope;
+		if (use_cached_slopes) {
+			// Invert compression into height. Avoid sampling adjacent atlas allocations.
+			vec2 pad = 0.5 / vec2(textureSize(snow_tex, 0));
+			vec2 coord = clamp(UV_local, atlas_bounds_0.xy + pad, atlas_bounds_0.zw - pad);
+			slope = -textureLod(cached_slopes, coord, 0.0).rg * max_height * vec2(textureSize(snow_tex, 0)) / metres_per_uv;
+		} else {
+			slope = prototype_smooth_vertex_normal
+				? box_snow_gradient(UV_local, step_uv, metres_per_uv, 0.0)
+				: snow_height_gradient(UV_local, texel_size, metres_per_uv);
+		}
 		vec3 slope_x = vec3(1.0, 0.0, 0.0) + local_up * slope.x;
 		vec3 slope_z = vec3(0.0, 0.0, 1.0) + local_up * slope.y;
 		float handedness = sign(dot(cross(NORMAL, TANGENT), BINORMAL));
@@ -471,7 +476,6 @@ void fragment() {
 	// View-space distance includes vertical separation. Skip four mip-3 taps
 	// at long range, keeping compression tint and the independent glow average.
 	float crystal_weight = crystal_strength;
-#if defined(TEST_RELIEF) || defined(TEST_SCREEN)
 	// Preserve depth tint, rim and thin-snow attenuation independently.
 	float valley_weight = 1.0;
 #ifdef TEST_RELIEF
@@ -480,11 +484,12 @@ void fragment() {
 	valley_weight = smoothstep(0.005, 0.03, depression);
 	crystal_weight *= valley_weight;
 #else
-	// Width in atlas texels per screen pixel. Valley shapes outlast individual facets.
-	float width_texels = max(footprint.x, footprint.y) * 0.25;
-	crystal_weight *= resolved;
-	valley_weight = 1.0 - smoothstep(1.0, 4.0, width_texels);
-#endif
+	if (fade_by_pixel_size) {
+		// Width in atlas texels per screen pixel. Valley shapes outlast individual facets.
+		float width_texels = max(footprint.x, footprint.y) * 0.25;
+		crystal_weight *= resolved;
+		valley_weight = 1.0 - smoothstep(1.0, 4.0, width_texels);
+	}
 #endif
 	if (fade_distant_crystals) {
 		crystal_weight *= 1.0 - smoothstep(64.0, 256.0, dot(VERTEX, VERTEX));
@@ -507,11 +512,7 @@ void fragment() {
 	// Full height saturates the ratio for any valid neighbourhood. Bare ice
 	// has no glow. Keep implicit detail derivatives above this branch.
 	float glow_factor = local_height > 0.0 ? 1.0 : 0.0;
-#if defined(TEST_RELIEF) || defined(TEST_SCREEN)
 	if (valley_weight > 0.0 && height_fraction > 0.0 && height_fraction < 1.0 && max_height > 0.0) {
-#else
-	if (height_fraction > 0.0 && height_fraction < 1.0 && max_height > 0.0) {
-#endif
 		// At mip 6 the old offsets span only 1/16 texel per side.
 		// Preserve the original kernel when the requested mip cannot fit.
 		float average_height;
@@ -524,9 +525,7 @@ void fragment() {
 		float squared = ratio * ratio;
 		glow_factor = glow_contrast == 4.0 ? squared * squared : pow(ratio, glow_contrast);
 	}
-#if defined(TEST_RELIEF) || defined(TEST_SCREEN)
 	glow_factor = mix(step(0.00001, height_fraction), glow_factor, valley_weight);
-#endif
 	glow_factor *= smoothstep(0.0, glow_min_depth, height_fraction);
 
 	vec3 ice_glow = ice_glow_color * ice_glow_strength * glow_factor;

@@ -14,13 +14,6 @@ const REGULAR_MORPH_END := 6.0
 ## Metres added to the reach of the near ring, because the leaves only follow the camera after it moved a metre.
 const NEAR_RING_MARGIN := 1.0
 
-## Rebuild a smooth surface between the texels of the atlas and shade every pixel from it. Off shows the plain
-## bilinear heights, and optimized fields then shade their vertices only. May change while the game is running.
-@export var smooth_surface := true
-## Add one finer ring around the camera, with twice the intervals of the finest leaves, so that lips and footprints get
-## rounder outlines. The smooth surface has shape between the texels for it to follow. The ring covers the leaves within
-## [method _near_ring_end] and blends out there with [member regular_geomorph]. Off saves triangles and changes silhouettes only.
-@export var fine_near_grid := true
 ## Positive enables resident grids. Only experimental irregular LOD uses this
 ## as a strict screen target. Zero keeps the fixed planes and grazing curve.
 ## Change in the Remote Inspector while the game is running to compare densities.
@@ -41,8 +34,17 @@ const NEAR_RING_MARGIN := 1.0
 ## Far vertices per internal pixel, capped at the near target before grid rounding.
 @export_range(0.0, 1.0, 0.000001) var adaptive_minimum_density := 0.015625
 
-## Values of [member smooth_surface] and [member fine_near_grid] the mesh was last built for, or -1 before the first time.
-var applied_surface := -1
+## Rebuild a smooth surface between the texels of the atlas and shade every pixel from it. Off shows the plain
+## bilinear heights, and optimized fields then shade their vertices only. Follows [member SnowSurface.surface_detail].
+var smooth_surface := true
+## Give the leaves around the camera twice the intervals of the other finest leaves, so that lips and footprints get
+## rounder outlines. The ring covers the leaves within [method _near_ring_end] and blends out there with
+## [member regular_geomorph]. It changes silhouettes only, since the smooth surface is shaded per pixel.
+var fine_near_grid := true
+## Intervals per leaf in use. Half of [member regular_intervals] with [member SnowSurface.reduced_detail].
+var leaf_intervals := 64
+## Read one sample instead of four for the averages behind crystals and glow.
+var reduced_averages := false
 ## Leaves split by the last partition, and finest leaves in the near ring. They stay a little longer, so borders do not
 ## flicker.
 var split_rects: Dictionary[Rect2, bool] = {}
@@ -94,6 +96,21 @@ func _prepare_grids() -> void:
 
 #region Regular grids
 
+## Take over the surface chosen in the graphics menu. Returns whether anything changed since the last call.
+## Reduced detail halves the intervals everywhere and always has the near ring, which then matches the spacing of SMOOTH.
+func _read_surface_settings() -> bool:
+	var smooth := surface_detail != SurfaceDetail.CLASSIC
+	var reduced := smooth and reduced_detail
+	var near := smooth and (reduced or surface_detail == SurfaceDetail.FINE)
+	var intervals := maxi(regular_intervals / 2, 16) if reduced else regular_intervals
+	if smooth == smooth_surface and near == fine_near_grid and intervals == leaf_intervals and reduced == reduced_averages:
+		return false
+	smooth_surface = smooth
+	fine_near_grid = near
+	leaf_intervals = intervals
+	reduced_averages = reduced
+	return true
+
 ## Recompute the blend ranges after a change of aggressiveness or depth. Returns whether they changed.
 func _update_regular_ranges() -> bool:
 	var ratio := pow(2.0, 1.0 / clampf(lod_aggressiveness, 0.75, 2.0))
@@ -111,7 +128,7 @@ func _update_regular_ranges() -> bool:
 ## finest leaf. Coarser leaves retain the same interval count over more land.
 ## [param near] gives a finest leaf of the near ring twice the intervals, up to two per texel.
 func _regular_grid(level: int, near := false) -> Vector2i:
-	var limit := mini(regular_intervals, mini(pixels.size.x, pixels.size.y) >> tree_depth)
+	var limit := mini(leaf_intervals, mini(pixels.size.x, pixels.size.y) >> tree_depth)
 	if near:
 		limit *= 2
 	var intervals := 1 << (tree_depth - level)

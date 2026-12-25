@@ -32,7 +32,7 @@ var next_split_rects: Dictionary[Rect2, bool] = {}
 var last_regular_morph := false
 var last_crystal_fade := false
 var previous_regular_intervals := -1
-## Whether the shader variant takes vertex normals from the slope cache. The smooth surface does not need them.
+## Whether the classic surface takes its vertex normals from the slope cache. The smooth surface does not need them.
 var reads_slopes := false
 
 #region Startup
@@ -84,7 +84,6 @@ func _select_rendering_profile() -> void:
 		"combined":
 			material.set_shader_parameter("prototype_fast_clamp", true)
 			material.set_shader_parameter("prototype_filtered_slope", true)
-			material.set_shader_parameter("prototype_single_tap_averages", true)
 			configure_level_of_detail(1.6, 26.0, false, true)
 		"":
 			if optimized_rendering:
@@ -95,21 +94,18 @@ func _select_rendering_profile() -> void:
 			_update_tree()
 
 ## Keep material switches local to this field, including when scenes share a resource.
+## The SNOW_SHADING environment variable leaves parts out for comparisons: baseline, cache, screen, relief or all.
 func _enable_optimized_rendering() -> void:
 	if debug_print:
 		print("[SNOW] %s: optimized rendering" % get_path())
 	material = material.duplicate() as ShaderMaterial
-	# Compile only the selected experiment. Keep the default shader shared.
 	var shading := OS.get_environment("SNOW_SHADING")
-	if shading.is_empty() and SnowComputeManager.experimental_optimizations_enabled():
-		shading = "all"
-	if shading in ["cache", "relief", "screen", "all"]:
+	material.set_shader_parameter("fade_by_pixel_size", shading in ["", "screen", "all"])
+	reads_slopes = shading in ["", "cache", "all"]
+	if shading == "relief":
 		var variant := Shader.new()
-		variant.code = ("#define TEST_CACHE\n#define TEST_SCREEN\n" if shading == "all" else "#define TEST_" + shading.to_upper() + "\n") + material.shader.code
+		variant.code = "#define TEST_RELIEF\n" + material.shader.code
 		material.shader = variant
-		reads_slopes = shading in ["cache", "all"]
-		if reads_slopes:
-			material.set_shader_parameter("cached_slopes", SnowComputeManager.slope_texture)
 	_cache_snow_bounds()
 	material.set_shader_parameter("prototype_smooth_vertex_normal", true)
 	for patch in patches:
@@ -119,12 +115,17 @@ func _enable_optimized_rendering() -> void:
 		_prepare_grids()
 	configure_level_of_detail(1.6, 0.0, false, true)
 
-## Rebuild a smooth surface in the shader instead of showing single texels. See snow_surface.gdshaderinc.
+## Tell the shader which surface to draw. See snow_surface.gdshaderinc.
 ## The vertices sample the atlas at the mip that matches their spacing at each distance.
 func _apply_smooth_surface() -> void:
 	material.set_shader_parameter("smooth_surface", smooth_surface)
-	if reads_slopes and not smooth_surface:
+	var simple_averages := reduced_averages or OS.get_environment("SNOWBALLING_SNOW_PROTOTYPE") == "combined"
+	material.set_shader_parameter("prototype_single_tap_averages", simple_averages)
+	var cached := reads_slopes and not smooth_surface
+	if cached:
 		SnowComputeManager.require_slopes()
+		material.set_shader_parameter("cached_slopes", SnowComputeManager.slope_texture)
+	material.set_shader_parameter("use_cached_slopes", cached)
 	var regular := optimized_rendering and adaptive_vertices_per_pixel > 0.0 and not experimental_irregular_lod
 	var curve := Vector3.ZERO
 	if regular and not regular_ranges.is_empty():
@@ -193,12 +194,11 @@ func _update_tree() -> void:
 	if adaptive_requested:
 		_apply_crystal_fade()
 	var wanted_density := adaptive_vertices_per_pixel if adaptive else 0.0
-	var intervals := regular_intervals if regular else 0
+	var surface_changed := _read_surface_settings()
+	var intervals := leaf_intervals if regular else 0
 	var density_changed := adaptive_target != wanted_density or previous_regular_intervals != intervals
 	previous_regular_intervals = intervals
-	var surface := int(smooth_surface) + 2 * int(fine_near_grid)
-	if applied_surface != surface:
-		applied_surface = surface
+	if surface_changed:
 		density_changed = true
 	if density_changed or morph_changed:
 		_apply_smooth_surface()

@@ -180,14 +180,6 @@ func _storage(binding: int, handle: RID) -> RDUniform:
 	u.add_id(handle)
 	return u
 
-## Read the local graphics preference before GPU resources and fields are created.
-## Environment-selected benchmark variants remain independent of this preference.
-func experimental_optimizations_enabled() -> bool:
-	if not OS.get_environment("SNOW_SHADING").is_empty():
-		return false
-	var config := ConfigFile.new()
-	return config.load("user://gfx/current_settings.cfg") == OK and config.get_value("effects", "experimental", 0) == 1
-
 func _ready() -> void:
 	var base_dir : String = get_script().resource_path.get_base_dir()
 

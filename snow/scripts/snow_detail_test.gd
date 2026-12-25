@@ -106,10 +106,12 @@ func _walk(side: float, distance: float) -> Vector3:
 	return Vector3(side + sin(distance * 0.6) * 0.8, 0, 5.0 - distance)
 
 ## Wait until rims, collapses and the eased display come to rest.
+## Snow slides for up to three seconds, whatever the frame rate, so a fixed number of frames is not enough.
 func _settle() -> void:
-	for i in 240:
-		await get_tree().process_frame
-	while not SnowComputeManager.tile_life.is_empty() or SnowComputeManager.settle_frames_left > 0:
+	# The stamps are still queued until the manager runs.
+	await _wait(10)
+	while not SnowComputeManager.settling.is_empty() or not SnowComputeManager.tile_life.is_empty() \
+			or SnowComputeManager.settle_frames_left > 0:
 		await get_tree().process_frame
 #endregion
 
