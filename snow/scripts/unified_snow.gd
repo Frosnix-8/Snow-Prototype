@@ -124,20 +124,28 @@ func _apply_smooth_surface() -> void:
 	material.set_shader_parameter("smooth_surface", smooth_surface)
 	var simple_averages := reduced_averages or OS.get_environment("SNOWBALLING_SNOW_PROTOTYPE") == "combined"
 	material.set_shader_parameter("prototype_single_tap_averages", simple_averages)
-	var cached := reads_slopes and not smooth_surface
+	_bind_cached_slopes(reads_slopes and not smooth_surface)
+	material.set_shader_parameter("vertex_spacing", _vertex_spacing_curve())
+
+## Let the shader read the slope cache, or stop it. The first use of the cache creates its texture.
+func _bind_cached_slopes(cached: bool) -> void:
 	if cached:
 		SnowComputeManager.require_slopes()
 		material.set_shader_parameter("cached_slopes", SnowComputeManager.slope_texture)
 	material.set_shader_parameter("use_cached_slopes", cached)
+
+## Spacing of the vertices over the distance, as atlas mips: x + y * log2(metres), and never below z.
+## Zero without regular grids, whose spacing follows no such curve.
+func _vertex_spacing_curve() -> Vector3:
 	var regular := optimized_rendering and adaptive_vertices_per_pixel > 0.0 and not experimental_irregular_lod
-	var curve := Vector3.ZERO
-	if regular and not regular_ranges.is_empty():
-		var texel := metres.x / pixels.size.x
-		curve.z = _spacing_mip(tree_depth, texel) - float(fine_near_grid)
-		# The first range ends where the second finest level takes over. From there the spacing doubles with every range.
-		curve.y = 1.0 / (log(regular_step) / log(2.0))
-		curve.x = _spacing_mip(maxi(tree_depth - 1, 0), texel) - curve.y * log(regular_ranges[0]) / log(2.0)
-	material.set_shader_parameter("vertex_spacing", curve)
+	if not regular or regular_ranges.is_empty():
+		return Vector3.ZERO
+	var texel := metres.x / pixels.size.x
+	var finest := _spacing_mip(tree_depth, texel) - float(fine_near_grid)
+	# The first range ends where the second finest level takes over. From there the spacing doubles with every range.
+	var growth := 1.0 / (log(regular_step) / log(2.0))
+	var at_one_metre := _spacing_mip(maxi(tree_depth - 1, 0), texel) - growth * log(regular_ranges[0]) / log(2.0)
+	return Vector3(at_one_metre, growth, finest)
 
 ## Distance between the vertices of a level, as the atlas mip whose texels are as large.
 func _spacing_mip(level: int, texel: float) -> float:
@@ -306,7 +314,7 @@ func _collect_leaves(rect: Rect2, level: int) -> void:
 		distance_sq = gap.length_squared() + vertical * vertical
 		var reach := regular_ranges[tree_depth - level - 1] * (7.0 / 6.0)
 		if split_rects.has(rect):
-			reach *= 1.12
+			reach *= HOLD_REACH
 		split = distance_sq < reach * reach
 	elif regular:
 		var vertical := focus.y - SNOW_MAX_HEIGHT * 0.5
