@@ -28,7 +28,9 @@ func _sample_drifts(noise: FastNoiseLite, compression: float, amplitude: float,
 	var grid := cells + Vector2i.ONE
 	var samples := PackedFloat32Array()
 	samples.resize(grid.x * grid.y)
-	var start := Vector2(global_position.x, global_position.z) - metres * 0.5
+	# Tools also sample fields that are not in the scene yet.
+	var origin := global_position if is_inside_tree() else position
+	var start := Vector2(origin.x, origin.z) - metres * 0.5
 	# Rotate into wind coordinates. Independent, low-frequency bends keep
 	# neighbouring crests related without repeating a fixed wavelength.
 	# Vary the characteristic scales a little per host seed. Keep the RNG
@@ -44,7 +46,7 @@ func _sample_drifts(noise: FastNoiseLite, compression: float, amplitude: float,
 	terrain.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
 	terrain.frequency = 1.0
 	terrain.fractal_type = FastNoiseLite.FRACTAL_NONE
-	var elevation := global_position.y
+	var elevation := origin.y
 	for z in grid.y:
 		for x in grid.x:
 			var point := start + Vector2(x, z) * spacing
