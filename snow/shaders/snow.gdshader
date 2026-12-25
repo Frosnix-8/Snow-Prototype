@@ -3,6 +3,9 @@
 shader_type spatial;
 render_mode depth_draw_opaque, diffuse_lambert_wrap, specular_schlick_ggx; 
 
+// Smallest cosine between the snow slope and the view that fragment() fades its glow with.
+const float SMALLEST_FACING = 0.001;
+
 global uniform float snowfall_offset;
 // Slopes written beside mip one. Only the classic surface reads them, see SnowComputeManager.require_slopes.
 uniform sampler2D cached_slopes : filter_linear, repeat_disable;
@@ -547,7 +550,9 @@ void fragment() {
 		ALBEDO += ice_glow;
 	}
 	// Use the snow slope before fine normal detail to keep the fade smooth.
-	float facing = clamp(dot(base_normal, VIEW), 0.0, 1.0);
+	// Slopes that face away keep a tiny value: pow(0) would drop the reduction to nothing there and draw their
+	// glow at full strength behind a hard edge, which shows on crater rims when the sharpness is close to 0.
+	float facing = clamp(dot(base_normal, VIEW), SMALLEST_FACING, 1.0);
 	float reduction = emission_reduction_intensity * pow(facing, emission_reduction_sharpness);
 	EMISSION = (ice_glow + ambient_fill) * (1.0 - reduction);
 	}
