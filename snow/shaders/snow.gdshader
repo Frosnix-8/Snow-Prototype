@@ -36,7 +36,8 @@ instance uniform float root_distance = 1.0;
 // Detail repeats per atlas UV unit, zero selects the original tile mapping.
 instance uniform vec2 detail_repeats = vec2(0.0);
 instance uniform vec2 UV_local_coordinates = vec2(0.0,0.0);
-instance uniform int lod_level : hint_range(0, 6, 1) = 0;
+// Zero is the finest ring of the tree and -1 the finer ring around the camera.
+instance uniform int lod_level : hint_range(-1, 6, 1) = 0;
 // = 128 / 2048
 uniform float tile_scale = 0.0625 ;
 uniform bool update_normal_on_vertex_displace = true;
@@ -84,6 +85,11 @@ uniform bool light_driven_ice_glow = false;
 group_uniforms;
 
 varying flat vec3 displacement_up;
+
+// Rebuild a smooth surface at the density of the mesh and of the screen. Off keeps the plain bilinear heights
+// with their separate normals. UnifiedSnow sets it from its own property of the same name.
+uniform bool smooth_surface = false;
+#include "res://addons/dynamic-interactible-snow/snow/shaders/snow_surface.gdshaderinc"
 
 
 // Zero means the surface needs dynamic clamping (legacy or small atlas region).
@@ -253,6 +259,15 @@ float vertex_height(vec2 uv) {
 	return sample_snow_height(uv);
 }
 
+// Height of a vertex on the rebuilt surface, with the exterior ring pinned to the ground if asked.
+float smooth_vertex_height(vec2 uv, float mip) {
+	vec2 edge = min(uv - surface_bounds.xy, surface_bounds.zw - uv);
+	if (snap_border && min(edge.x, edge.y) <= 0.0000001) {
+		return 0.0;
+	}
+	return (1.0 - smooth_snow(uv, mip).z) * max_height;
+}
+
 // Reconstruct the triangle of a coarser PlaneMesh. Godot splits each cell
 // between (1,0) and (0,1). Sampling that diagonal also preserves pinned edges.
 float grid_height(vec2 uv, float level) {
@@ -301,17 +316,20 @@ float morph_height(vec2 uv, vec3 offset_m, float minimum_lod) {
 vec2 regular_morph_uv(vec2 uv, vec3 camera_local) {
 	vec2 grid = round(uv * patch_segments);
 	float end_m = root_distance;
-	for (int i = 0; i < 5; i++) {
+	for (int i = 0; i < 6; i++) {
 		if (float(lod_level + i) >= -morph_levels) { break; }
 		vec2 xz = patch_center + (grid / patch_segments - 0.5) * leaf_size;
 		vec3 delta = vec3(xz.x, max_height * 0.5, xz.y) - camera_local;
-		float t = dot(delta, delta) / (end_m * end_m);
-		if (t <= 0.49) { break; }
+		// The near ring blends in a narrower band that ends where the first ring starts to blend.
+		bool near = lod_level + i < 0;
+		float t = dot(delta, delta) / (end_m * end_m * (near ? 0.49 : 1.0));
+		float start = near ? 0.72 : 0.49;
+		if (t <= start) { break; }
 		float stride = exp2(float(i + 1));
 		vec2 parent = floor(grid / stride) * stride;
-		grid = mix(grid, parent, smoothstep(0.49, 1.0, t));
+		grid = mix(grid, parent, smoothstep(start, 1.0, t));
 		if (t < 1.0) { break; }
-		end_m *= regular_step;
+		if (!near) { end_m *= regular_step; }
 	}
 	return grid / patch_segments;
 }
@@ -347,12 +365,20 @@ void vertex() {
 	}
 	VERTEX.xz += patch_center;
 	vec2 UV_local = (UV * (patch_extent.x > 0.0 ? patch_extent : vec2(tile_scale))) + UV_local_coordinates;
+	float spacing = 0.0;
+	if (smooth_surface && preview_compression < 0.0) {
+		vec3 camera_local = (world_to_local * MAIN_CAM_INV_VIEW_MATRIX[3]).xyz;
+		spacing = spacing_mip(vec3(VERTEX.x, max_height * 0.5, VERTEX.z) - camera_local);
+	}
 	vec3 local_up = normalize(world_to_local[1].xyz);
 	displacement_up = local_up;
 
 	if (preview_compression < 0.0) {
 		float final_height;
-		if (morph_levels == 0.0 || minimum_lod >= morph_levels) {
+		if (smooth_surface) {
+			// The smoothing covers one more mip than it samples.
+			final_height = smooth_vertex_height(UV_local, clamp(spacing - 1.0, 0.0, LAST_HEIGHT_MIP));
+		} else if (morph_levels == 0.0 || minimum_lod >= morph_levels) {
 			final_height = vertex_height(UV_local);
 		} else {
 			vec3 offset_m = VERTEX - (world_to_local * MAIN_CAM_INV_VIEW_MATRIX[3]).xyz;
@@ -361,7 +387,7 @@ void vertex() {
 		VERTEX += local_up * final_height;
 	}
 
-	if (preview_compression < 0.0 && (use_vertex_normals || prototype_smooth_vertex_normal) && update_normal_on_vertex_displace) {
+	if (preview_compression < 0.0 && !smooth_surface && (use_vertex_normals || prototype_smooth_vertex_normal) && update_normal_on_vertex_displace) {
 		float texel_size = 1.0 / float(textureSize(snow_tex, 0).x);
 		vec2 metres_per_uv = patch_extent.x > 0.0 ? leaf_size / patch_extent : vec2(6.0 / tile_scale);
 		// A shared atlas-space radius keeps equal positions equal across patch LODs.
@@ -393,8 +419,10 @@ void fragment() {
 	vec3 tangent = TANGENT;
 	float handedness = dot(cross(base_normal, tangent), BINORMAL) < 0.0 ? -1.0 : 1.0;
 
-	if (preview_compression < 0.0 && !use_vertex_normals && !prototype_smooth_vertex_normal && update_normal_on_vertex_displace) {
-		vec2 slope = fragment_height_gradient(UV_local);
+	bool rebuilt = smooth_surface && preview_compression < 0.0;
+	vec3 surface = rebuilt ? smooth_snow(UV_local, pixel_mip(UV_local)) : vec3(0.0);
+	if (rebuilt || (preview_compression < 0.0 && !use_vertex_normals && !prototype_smooth_vertex_normal && update_normal_on_vertex_displace)) {
+		vec2 slope = rebuilt ? surface.xy * (patch_extent / leaf_size) : fragment_height_gradient(UV_local);
 		vec3 slope_x = vec3(1.0, 0.0, 0.0) + displacement_up * slope.x;
 		vec3 slope_z = vec3(0.0, 0.0, 1.0) + displacement_up * slope.y;
 		base_normal = normalize(mat3(VIEW_MATRIX) * MODEL_NORMAL_MATRIX * cross(slope_z, slope_x));
@@ -402,7 +430,7 @@ void fragment() {
 	tangent = normalize(tangent - base_normal * dot(tangent, base_normal));
 	vec3 binormal = cross(base_normal, tangent) * handedness;
 
-	float compression = snow_depth(UV_local, 0.0);
+	float compression = rebuilt ? surface.z : snow_depth(UV_local, 0.0);
 	float height_fraction = 1.0 - clamp(compression, 0.0, 1.0);
 	float local_height = height_fraction * max_height;
 	vec2 detail_uv = (patch_extent.x > 0.0 ? (UV_local - surface_bounds.xy) * detail_repeats : UV) * detail_scale;

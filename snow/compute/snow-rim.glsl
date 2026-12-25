@@ -66,6 +66,11 @@ float noise(vec2 p) {
 			mix(hash(cell + vec2(0, 1)), hash(cell + vec2(1, 1)), f.x), f.y) * 2.0 - 1.0;
 }
 
+// Crumbs of a frequency per metre, fading out where the atlas has too few pixels to draw them.
+float crumbs(vec2 place, float frequency, float pixels_per_metre) {
+	return noise(place * frequency) * smoothstep(1.0, 5.0, pixels_per_metre / frequency);
+}
+
 void main() {
 	int header = int(gl_WorkGroupID.z) * 3;
 	int key = words[header];
@@ -123,7 +128,7 @@ void main() {
 		if (s.metres > 0.0) pixels_per_metre = s.radii * size / s.metres;
 	}
 	vec2 place = vec2(pixel) / pixels_per_metre;
-	deposit *= 1.0 + params.roughness * (0.6 * noise(place * 7.0) + 0.4 * noise(place * 16.0));
+	deposit *= 1.0 + params.roughness * (0.6 * crumbs(place, 7.0, pixels_per_metre.x) + 0.4 * crumbs(place, 16.0, pixels_per_metre.x));
 	float result = clamp(imageLoad(snow_atlas, pixel).r - params.offset, 0.0, 1.0);
 	imageStore(snow_atlas, pixel, vec4(max(result - deposit, 0.0) + params.offset));
 }

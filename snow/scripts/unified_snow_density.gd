@@ -11,7 +11,16 @@ extends "unified_snow_patches.gd"
 const GRID_AXES: Array[int] = [1, 2, 3, 4, 5, 6, 8, 10, 13, 16, 20, 25, 32, 40, 51, 64, 81, 102, 128, 161, 203, 256, 323, 406, 512]
 ## Transition ends here in metres at the finest level. LOD Aggressiveness scales coarser rings.
 const REGULAR_MORPH_END := 6.0
+## Metres added to the reach of the near ring, because the leaves only follow the camera after it moved a metre.
+const NEAR_RING_MARGIN := 1.0
 
+## Rebuild a smooth surface between the texels of the atlas and shade every pixel from it. Off shows the plain
+## bilinear heights, and optimized fields then shade their vertices only. May change while the game is running.
+@export var smooth_surface := true
+## Add one finer ring around the camera, with twice the intervals of the finest leaves, so that lips and footprints get
+## rounder outlines. The smooth surface has shape between the texels for it to follow. The ring covers the leaves within
+## [method _near_ring_end] and blends out there with [member regular_geomorph]. Off saves triangles and changes silhouettes only.
+@export var fine_near_grid := true
 ## Positive enables resident grids. Only experimental irregular LOD uses this
 ## as a strict screen target. Zero keeps the fixed planes and grazing curve.
 ## Change in the Remote Inspector while the game is running to compare densities.
@@ -32,6 +41,11 @@ const REGULAR_MORPH_END := 6.0
 ## Far vertices per internal pixel, capped at the near target before grid rounding.
 @export_range(0.0, 1.0, 0.000001) var adaptive_minimum_density := 0.015625
 
+## Values of [member smooth_surface] and [member fine_near_grid] the mesh was last built for, or -1 before the first time.
+var applied_surface := -1
+## Leaves split by the last partition, and finest leaves in the near ring. They stay a little longer, so borders do not
+## flicker.
+var split_rects: Dictionary[Rect2, bool] = {}
 ## Growth of the range from one level to the next, derived from [member lod_aggressiveness].
 var regular_step := 0.0
 ## Distance in metres at which each level finishes blending into its parent, finest first.
@@ -95,12 +109,34 @@ func _update_regular_ranges() -> bool:
 
 ## Use a nested lattice, capped by the actual allocated heightmap at the
 ## finest leaf. Coarser leaves retain the same interval count over more land.
-func _regular_grid(level: int) -> Vector2i:
+## [param near] gives a finest leaf of the near ring twice the intervals, up to two per texel.
+func _regular_grid(level: int, near := false) -> Vector2i:
 	var limit := mini(regular_intervals, mini(pixels.size.x, pixels.size.y) >> tree_depth)
+	if near:
+		limit *= 2
 	var intervals := 1 << (tree_depth - level)
 	while intervals * 2 <= mini(limit, 512):
 		intervals *= 2
 	return Vector2i.ONE * intervals
+
+## Distance in metres at which the near ring has blended into the finest leaves. The next blend starts right there,
+## see [code]regular_morph_uv[/code] in the shader.
+func _near_ring_end() -> float:
+	return regular_ranges[0] * 0.7
+
+## Whether a finest leaf belongs to the near ring at this squared distance in metres. [param inside] tells whether it
+## did before, which holds it a little longer.
+func _in_near_ring(distance_sq: float, inside: bool) -> bool:
+	if not fine_near_grid:
+		return false
+	var reach := (_near_ring_end() + NEAR_RING_MARGIN) * (1.12 if inside else 1.0)
+	return distance_sq < reach * reach
+
+## Tell the shader whether a finest leaf starts blending one ring earlier.
+func _set_near_ring(patch: MeshInstance3D, near: bool) -> void:
+	var lod := -1 if near else 0
+	if patch.get_instance_shader_parameter("lod_level") != lod:
+		patch.set_instance_shader_parameter("lod_level", lod)
 
 #endregion
 
@@ -116,7 +152,8 @@ func _update_adaptive_grids(camera: Camera3D) -> void:
 		var old := Vector2i.ZERO
 		if mesh != planes[level]:
 			old = Vector2i(mesh.subdivide_width + 1, mesh.subdivide_depth + 1)
-		var ideal := _regular_grid(level)
+		var near := level == tree_depth and split_rects.has(rect)
+		var ideal := _regular_grid(level, near)
 		if experimental_irregular_lod:
 			ideal = _adaptive_grid_counts(camera, rect, level, old)
 			var minimum := 1 << (tree_depth - level)
@@ -131,6 +168,8 @@ func _update_adaptive_grids(camera: Camera3D) -> void:
 		var mesh := grid_library.meshes[grid]
 		if patch.mesh != mesh:
 			patch.mesh = mesh
+		if regular_geomorph and not experimental_irregular_lod and partition[rect] == tree_depth:
+			_set_near_ring(patch, split_rects.has(rect))
 		if patch.get_instance_shader_parameter("patch_segments") != Vector2(grid):
 			patch.set_instance_shader_parameter("patch_segments", Vector2(grid))
 		if patch.get_instance_shader_parameter("edge_strides") != encoded:

@@ -17,7 +17,7 @@ Run `snow/scenes/snow_experiment.tscn` with F6 in Snowballing using Forward+. Ar
 
 ## Physical snow
 
-`snow/physical_snow` (on by default, read at startup) decides whether snow moves after an edit. Off gives the previous behavior. All tuning values are in `scripts/snow_physics.gd`, shared by the atlas and the collision.
+`snow/physical_snow` (off by default, read at startup) decides whether snow moves after an edit. Off gives the previous behavior. All tuning values are in `scripts/snow_physics.gd`, shared by the atlas and the collision.
 
 1. An edit presses the snow, as before.
 2. A share of the removed snow piles up in a rim around the edit. The rest is packed for good, so every edit that digs still loses volume. The rim takes `RIM_WIDTH` of the edit's radius and stays between `RIM_MIN_WIDTH` and `RIM_MAX_WIDTH`.
@@ -66,6 +66,21 @@ Cost in a match with five bots and an extra ball every 0.7 s (Apple M5 Pro, 1920
 | Snow on the main thread | 0.03, 0.63 | 0.04, 0.77 |
 
 Medians of equal rounds differed by up to 0.33 ms per frame, more than physical snow adds. `part=cost` reports several times more GPU time than a match, probably because the GPU clocks down when it has little to draw. Use it to compare versions of the snow, not to predict frame times.
+
+## Smooth surface
+
+The atlas and the mesh never have the same density. In Arena 2 a texel covers 4.7 cm, while vertices are 4 cm apart near the camera and farther apart in the distance. Plain bilinear reads showed texels as facets where the mesh is finer, and picked single heights where it is coarser. `shaders/snow_surface.gdshaderinc` rebuilds a continuous surface instead:
+
+- **Shape:** `smooth_snow` takes four bilinear reads one mip texel apart, which add up to a quadratic B-spline. The same reads give its exact slope, so light always matches the shape.
+- **Vertices** read the mip that matches their spacing. `vertex_spacing` derives it from the camera distance alone, so leaves of different density agree along their seams.
+- **Pixels** read the mip that matches their own size and take their normals from the slope. The slope cache of the older surface is only created when `smooth_surface` is off.
+- **Near ring:** `fine_near_grid` doubles the intervals of the finest leaves within about 5 m of the camera. It uses resident grids and never changes the atlas or the collision.
+
+Both are properties of `unified_snow_density.gd` and can change while the game runs. `fine_near_grid = false` is the cheaper choice: shading stays smooth, but nearby lips and footprints get more angular outlines.
+
+In physical snow, `snow-settle.glsl` turns its eight slide directions from round to round so that round craters keep round walls. `snow-rim.glsl` fades out noise too fine for the atlas.
+
+Run `scenes/snow_detail_test.tscn` for pictures on an isolated field. In Snowballing, `tests/snow_surface.tscn` compares the old and new surface in Arena 2 and times each part.
 
 ## Setup
 

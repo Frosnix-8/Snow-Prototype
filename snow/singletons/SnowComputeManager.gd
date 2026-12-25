@@ -13,7 +13,7 @@ var rd : RenderingDevice
 # Defined as uninitialized properties to prevent static compilation path errors on macOS
 var ATLAS_SHADER : RDShaderFile
 var SMOOTH_SHADER : RDShaderFile
-## Optional half-resolution slope cache, populated alongside mip one only.
+## Optional half-resolution slope cache, populated alongside mip one only. Built by [method require_slopes].
 var slope_texture := Texture2DRD.new()
 var slope_shader := RID()
 var slope_pipeline := RID()
@@ -200,16 +200,6 @@ func _ready() -> void:
 	_compile_shader()
 	_compile_smoothing_shader()
 	_compile_mipmap_shader()
-	if OS.get_environment("SNOW_SHADING") == "cache" or experimental_optimizations_enabled():
-		var kernel: RDShaderFile = load(base_dir.path_join("../compute/snow-slopes.glsl").simplify_path())
-		slope_shader = rd.shader_create_from_spirv(kernel.get_spirv())
-		slope_pipeline = rd.compute_pipeline_create(slope_shader)
-		var fmt := RDTextureFormat.new()
-		fmt.width = atlas_resolution >> 1
-		fmt.height = fmt.width
-		fmt.format = RenderingDevice.DATA_FORMAT_R16G16_SFLOAT
-		fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
-		slope_texture.texture_rd_rid = rd.texture_create(fmt, RDTextureView.new())
 	_compile_noise_shader()
 	_compile_physics_shaders()
 	_create_atlas()
@@ -217,6 +207,25 @@ func _ready() -> void:
 	_create_displayed_atlas()
 	if debug_print:
 		print("[SNOW] Atlas resolution %d × %d" % [atlas_resolution, atlas_resolution])
+
+## Build the slope cache for a surface that still takes its normals from the vertices, and fill it with the next pass.
+## The smooth surface finds slopes while it filters, so most sessions never pay for this texture and its writes.
+func require_slopes() -> void:
+	if slope_pipeline.is_valid():
+		return
+	var kernel: RDShaderFile = load((get_script().resource_path.get_base_dir() as String).path_join("../compute/snow-slopes.glsl").simplify_path())
+	slope_shader = rd.shader_create_from_spirv(kernel.get_spirv())
+	slope_pipeline = rd.compute_pipeline_create(slope_shader)
+	var fmt := RDTextureFormat.new()
+	fmt.width = atlas_resolution >> 1
+	fmt.height = fmt.width
+	fmt.format = RenderingDevice.DATA_FORMAT_R16G16_SFLOAT
+	fmt.usage_bits = RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT
+	slope_texture.texture_rd_rid = rd.texture_create(fmt, RDTextureView.new())
+	for handle in mip_uniform_sets:
+		rd.free_rid(handle)
+	_create_mip_uniform_sets()
+	publish_initial_atlas()
 
 ## Returns the texture the snow material should sample.
 func get_snow_display_texture() -> Texture2DRD:

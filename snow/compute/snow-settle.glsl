@@ -53,6 +53,9 @@ layout(push_constant) uniform Params {
 // Steps without motion before a tile sleeps, two rounds of all strides. Motion is metres per step.
 const int SLEEP_AFTER = 8;
 const float MOTION = 0.0003;
+// Snow slides along eight directions. They turn within their 45 degrees from round to round, or the walls of round
+// craters would end up with eight flat sides.
+const float TURNS[4] = float[](0.0, 0.3927, 0.19635, 0.58905);
 const ivec2 AXES[4] = ivec2[](ivec2(1, 0), ivec2(0, 1), ivec2(1, 1), ivec2(1, -1));
 
 float height_at(ivec2 p) {
@@ -63,13 +66,17 @@ bool inside(ivec2 p, ivec4 rect) {
 	return all(greaterThanEqual(p, rect.xy)) && all(lessThan(p, rect.zw));
 }
 
-ivec2 stride_of(Field field) {
-	return max(ivec2(round(params.stride * field.scale.xy)), ivec2(1));
+vec2 stride_of(Field field) {
+	return max(params.stride * field.scale.xy, vec2(1.0));
 }
 
-// The eight neighbors of a pixel, one stride away.
-ivec2 offset_of(int n, ivec2 stride) {
-	return AXES[n >> 1] * stride * ((n & 1) == 0 ? 1 : -1);
+// The eight neighbors of a pixel, one stride away. Opposite ones mirror each other, so both ends of a pair agree.
+ivec2 offset_of(int n, vec2 stride) {
+	float angle = float(n >> 1) * 0.7853982 + TURNS[(int(params.step) >> 2) & 3];
+	// A stride of one pixel still has to reach the diagonal neighbors.
+	vec2 direction = vec2(cos(angle), sin(angle));
+	if (max(stride.x, stride.y) < 1.5) direction /= max(abs(direction.x), abs(direction.y));
+	return ivec2(round(direction * stride)) * ((n & 1) == 0 ? 1 : -1);
 }
 
 int slot_of(ivec2 p) {
@@ -171,7 +178,7 @@ void main() {
 		float level = heights[corner.y * 8 + corner.x];
 		bool valid = inside(examined, field.rect);
 		if (valid) {
-			ivec2 stride = stride_of(field);
+			vec2 stride = stride_of(field);
 			for (int n = part * 2; n < part * 2 + 2; ++n) {
 				ivec2 off = offset_of(n, stride);
 				if (!inside(examined + off, field.rect)) continue;
@@ -198,7 +205,7 @@ void main() {
 	uint own = copies[index];
 	float height = float(own >> 12) / 1048575.0 * params.full_height;
 	float own_strength = float(own & 4095u) / 4095.0;
-	ivec2 stride = stride_of(field);
+	vec2 stride = stride_of(field);
 	float change = 0.0;
 	for (int n = 0; n < 8; ++n) {
 		ivec2 off = offset_of(n, stride);

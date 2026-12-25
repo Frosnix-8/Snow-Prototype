@@ -26,13 +26,14 @@ const TREE_UPDATE_INTERVAL := 6
 ## Camera and view direction of the last partition.
 var lod_camera: Camera3D
 var lod_view := Vector3.ZERO
-## Leaves split by the last partition. They keep their split slightly longer, so borders do not flicker.
-var split_rects: Dictionary[Rect2, bool] = {}
+## Splits collected for the next partition, see [member split_rects].
 var next_split_rects: Dictionary[Rect2, bool] = {}
 ## Settings applied by the last update, to notice changes.
 var last_regular_morph := false
 var last_crystal_fade := false
 var previous_regular_intervals := -1
+## Whether the shader variant takes vertex normals from the slope cache. The smooth surface does not need them.
+var reads_slopes := false
 
 #region Startup
 
@@ -106,7 +107,8 @@ func _enable_optimized_rendering() -> void:
 		var variant := Shader.new()
 		variant.code = ("#define TEST_CACHE\n#define TEST_SCREEN\n" if shading == "all" else "#define TEST_" + shading.to_upper() + "\n") + material.shader.code
 		material.shader = variant
-		if shading in ["cache", "all"]:
+		reads_slopes = shading in ["cache", "all"]
+		if reads_slopes:
 			material.set_shader_parameter("cached_slopes", SnowComputeManager.slope_texture)
 	_cache_snow_bounds()
 	material.set_shader_parameter("prototype_smooth_vertex_normal", true)
@@ -116,6 +118,26 @@ func _enable_optimized_rendering() -> void:
 	if adaptive_vertices_per_pixel > 0.0:
 		_prepare_grids()
 	configure_level_of_detail(1.6, 0.0, false, true)
+
+## Rebuild a smooth surface in the shader instead of showing single texels. See snow_surface.gdshaderinc.
+## The vertices sample the atlas at the mip that matches their spacing at each distance.
+func _apply_smooth_surface() -> void:
+	material.set_shader_parameter("smooth_surface", smooth_surface)
+	if reads_slopes and not smooth_surface:
+		SnowComputeManager.require_slopes()
+	var regular := optimized_rendering and adaptive_vertices_per_pixel > 0.0 and not experimental_irregular_lod
+	var curve := Vector3.ZERO
+	if regular and not regular_ranges.is_empty():
+		var texel := metres.x / pixels.size.x
+		curve.z = _spacing_mip(tree_depth, texel) - float(fine_near_grid)
+		# The first range ends where the second finest level takes over. From there the spacing doubles with every range.
+		curve.y = 1.0 / (log(regular_step) / log(2.0))
+		curve.x = _spacing_mip(maxi(tree_depth - 1, 0), texel) - curve.y * log(regular_ranges[0]) / log(2.0)
+	material.set_shader_parameter("vertex_spacing", curve)
+
+## Distance between the vertices of a level, as the atlas mip whose texels are as large.
+func _spacing_mip(level: int, texel: float) -> float:
+	return log(metres.x / (1 << level) / _regular_grid(level).x / texel) / log(2.0)
 
 ## Cache valid texel centres in atlas UVs on this field's private material.
 ## Empty mip interiors keep the shader's small-reservation fallback.
@@ -174,6 +196,12 @@ func _update_tree() -> void:
 	var intervals := regular_intervals if regular else 0
 	var density_changed := adaptive_target != wanted_density or previous_regular_intervals != intervals
 	previous_regular_intervals = intervals
+	var surface := int(smooth_surface) + 2 * int(fine_near_grid)
+	if applied_surface != surface:
+		applied_surface = surface
+		density_changed = true
+	if density_changed or morph_changed:
+		_apply_smooth_surface()
 	var grids_changed := density_changed
 	if adaptive and not regular:
 		density_changed = _update_distance_settings() or density_changed
@@ -202,9 +230,9 @@ func _update_tree() -> void:
 	lod_camera = camera
 	lod_view = view
 	shadow_setting = shadow_quality
-	_partition_field()
+	var ring_moved := _partition_field()
 	if not shadows_changed and shadow_range <= 0.0 and leaves == partition.keys():
-		if grids_changed:
+		if grids_changed or (regular and ring_moved):
 			_update_adaptive_grids(camera)
 		return
 	_retire_missing_leaves()
@@ -251,11 +279,14 @@ func _prepare_adaptive_root(density_changed: bool) -> void:
 	root_lod = tree_depth
 
 ## Choose the leaves for the current focus. Fills [member partition] without touching any node.
-func _partition_field() -> void:
+## Returns whether a split or the near ring changed.
+func _partition_field() -> bool:
 	partition.clear()
 	next_split_rects.clear()
 	_collect_leaves(Rect2(Vector2.ZERO, Vector2.ONE), 0)
+	var changed := split_rects != next_split_rects
 	split_rects.assign(next_split_rects)
+	return changed
 
 ## Collect the target leaves without changing any render nodes.
 func _collect_leaves(rect: Rect2, level: int) -> void:
@@ -274,6 +305,10 @@ func _collect_leaves(rect: Rect2, level: int) -> void:
 		if split_rects.has(rect):
 			reach *= 1.12
 		split = distance_sq < reach * reach
+	elif regular:
+		var vertical := focus.y - SNOW_MAX_HEIGHT * 0.5
+		if _in_near_ring(gap.length_squared() + vertical * vertical, split_rects.has(rect)):
+			next_split_rects[rect] = true
 	elif split and max_screen_error_px > 0.0 and is_instance_valid(lod_camera):
 		split = distance_sq < NEAR_SPLIT_SQ or _exceeds_screen_error(rect, center, size)
 	if not regular and not split and level < tree_depth and adaptive_target > 0.0:
