@@ -53,6 +53,14 @@ uniform float detail_scale : hint_range(0.1, 32.0, 0.1) = 8.0;
 uniform float detail_normal_strength : hint_range(0.0, 2.0, 0.05) = 0.5;
 uniform float detail_albedo_strength : hint_range(0.0, 1.0, 0.05) = 0.3;
 uniform float detail_downward_darkening : hint_range(0.0, 5.0, 0.1) = 0.2;
+// ---- Rim: how snow looks where the view grazes it. The defaults are the look of the day. ----
+group_uniforms rim;
+// Share of white mixed into the snow color at the most grazing angle.
+uniform float rim_whiteness : hint_range(0.0, 1.0, 0.01) = 0.5;
+// Extra light reflected there: 1 doubles it. Dark snow stays dark.
+uniform float rim_strength : hint_range(0.0, 4.0, 0.05) = 0.0;
+// Share of white mixed into all snow, at any angle.
+uniform float snow_whiteness : hint_range(0.0, 1.0, 0.01) = 0.0;
 group_uniforms crystals;
 uniform float crystal_strength : hint_range(0.0, 1.0) = 1.0;
 group_uniforms stylized_ice;
@@ -457,7 +465,10 @@ void fragment() {
 	float rim2 = rim * rim;
 	float rim_fresnel = rim2 * rim2;
 	ALBEDO = mix(ice_color, ice_color * detail_albedo, detail_albedo_strength);
-	ALBEDO = mix(ALBEDO, vec3(1.0), rim_fresnel * 0.5);
+	// ---- Rim, see the uniforms of the same name ----
+	ALBEDO = mix(ALBEDO, vec3(1.0), snow_whiteness);
+	ALBEDO = mix(ALBEDO, vec3(1.0), rim_fresnel * rim_whiteness);
+	ALBEDO *= 1.0 + rim_strength * rim_fresnel;
 	
 	if (detail_downward_darkening > 0.0) {
 		vec3 view_down = -VIEW_MATRIX[1].xyz;
