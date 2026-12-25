@@ -19,8 +19,8 @@ enum StampMode {
 
 ## Rules for how displaced snow moves.
 const Physics = preload("snow_physics.gd")
-## Height of untouched, full snow above the surface origin, in metres.
-const SNOW_MAX_HEIGHT := 2.0
+## Height of untouched, full snow above the surface origin, in metres. Saved snow maps count in the same height.
+const SNOW_MAX_HEIGHT := SnowMap.MAX_HEIGHT_M
 ## Edge of a legacy tile in metres. Detail textures and mesh density are still expressed per tile.
 const TILE_SIZE := 6.0
 ## Pass this as a contact height to press the stamp to its own depth limit.

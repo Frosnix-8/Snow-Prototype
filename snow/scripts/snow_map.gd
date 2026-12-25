@@ -4,12 +4,14 @@ extends Resource
 ## The painted snow a field starts a match with. It replaces the random wind drifts of that field.
 ##
 ## Paint it in SnowRoller, the arena builder of Snowballing, or build one from code with [method write_heights].[br]
-## Heights are metres above the base of the field, from 0 (bare ground) to [constant SnowSurface.SNOW_MAX_HEIGHT].
+## Heights are metres above the base of the field, from 0 (bare ground) to [constant MAX_HEIGHT_M].
 ## They sit on the corners of a regular grid, row by row, so the first and last ones lie exactly on the border.[br]
 ## The file holds a lossless picture of the heights in steps of half a millimetre, finer than the snow atlas can show.
 ## Every peer has its own copy of the file, so nothing has to be sent when a match starts. The host only sends
 ## [method fingerprint], which lets a guest with other files notice it before the map loads.
 
+## Height of full snow in metres. [constant SnowSurface.SNOW_MAX_HEIGHT] is the same number.
+const MAX_HEIGHT_M := 2.0
 ## Heights between bare ground and full snow. One step is 0.49 mm.
 const STEPS := 4096
 ## Heights per metre of a new map. Twice the density of the collision, so each collision vertex reads one height.
@@ -67,9 +69,9 @@ func read_heights() -> PackedFloat32Array:
 		return heights
 	var steps := image.get_data()
 	heights.resize(size.x * size.y)
-	const STEP_M := SnowSurface.SNOW_MAX_HEIGHT / STEPS
+	const STEP_M := MAX_HEIGHT_M / STEPS
 	for i in heights.size():
-		heights[i] = minf(steps.decode_u16(i * 2) * STEP_M, SnowSurface.SNOW_MAX_HEIGHT)
+		heights[i] = minf(steps.decode_u16(i * 2) * STEP_M, MAX_HEIGHT_M)
 	return heights
 
 ## Pack heights in metres. [param grid] is the number of heights along X and Z, over a field of [param field_metres].
@@ -77,7 +79,7 @@ func write_heights(heights: PackedFloat32Array, grid: Vector2i, field_metres: Ve
 	assert(heights.size() == grid.x * grid.y)
 	var steps := PackedByteArray()
 	steps.resize(heights.size() * 2)
-	const STEPS_PER_M := STEPS / SnowSurface.SNOW_MAX_HEIGHT
+	const STEPS_PER_M := STEPS / MAX_HEIGHT_M
 	for i in heights.size():
 		steps.encode_u16(i * 2, clampi(roundi(heights[i] * STEPS_PER_M), 0, STEPS))
 	# The low and the high byte become grey and alpha, which PNG predicts like one 16-bit value.
@@ -111,5 +113,5 @@ static func resample(heights: PackedFloat32Array, grid: Vector2i, wanted: Vector
 static func to_compression(heights: PackedFloat32Array) -> PackedFloat32Array:
 	var result := heights.duplicate()
 	for i in result.size():
-		result[i] = 1.0 - result[i] / SnowSurface.SNOW_MAX_HEIGHT
+		result[i] = 1.0 - result[i] / MAX_HEIGHT_M
 	return result
