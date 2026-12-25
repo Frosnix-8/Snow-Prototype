@@ -1,0 +1,115 @@
+@tool
+class_name SnowMap
+extends Resource
+## The painted snow a field starts a match with. It replaces the random wind drifts of that field.
+##
+## Paint it with the SnowRoller addon, or build one from code with [method write_heights].[br]
+## Heights are metres above the base of the field, from 0 (bare ground) to [constant SnowSurface.SNOW_MAX_HEIGHT].
+## They sit on the corners of a regular grid, row by row, so the first and last ones lie exactly on the border.[br]
+## The file holds a lossless picture of the heights in steps of half a millimetre, finer than the snow atlas can show.
+## Every peer has its own copy of the file, so nothing has to be sent when a match starts. The host only sends
+## [method fingerprint], which lets a guest with other files notice it before the map loads.
+
+## Heights between bare ground and full snow. One step is 0.49 mm.
+const STEPS := 4096
+## Heights per metre of a new map. Twice the density of the collision, so each collision vertex reads one height.
+const DEFAULT_DENSITY := 8
+
+## What the file name of a map scene gains to name its painted snow, as in [code]quarry_snow.res[/code].
+const FILE_SUFFIX := "_snow"
+
+## Size in metres of the field this was painted for. Another size would stretch the snow.
+@export_storage var metres := Vector2.ZERO
+## Number of heights along X and Z.
+@export_storage var size := Vector2i.ZERO
+## The heights as a lossless picture. Use [method read_heights] instead of reading this.
+@export_storage var picture := PackedByteArray()
+
+## Grid that a field of [param metres] needs with [param density] heights per metre.
+static func grid_for(metres: Vector2, density := DEFAULT_DENSITY) -> Vector2i:
+	return Vector2i((metres * density).round()).max(Vector2i.ONE) + Vector2i.ONE
+
+## The painted snow in [param path], or null when the file is missing or holds something else.
+static func open(path: String) -> SnowMap:
+	return load(path) as SnowMap if ResourceLoader.exists(path) else null
+
+## Path of the painted snow that belongs to a map scene. A map with several fields gives each one its own [param field].
+static func path_for(scene: String, field := "") -> String:
+	return scene.get_basename() + FILE_SUFFIX + ("" if field.is_empty() else "_" + field.to_snake_case()) + ".res"
+
+## A short text that changes when any painted snow file beside [param scene] does. Empty without painted snow.
+static func fingerprint(scene: String) -> String:
+	var prefix := path_for(scene).get_basename().get_file()
+	var folder := scene.get_base_dir()
+	var sums := PackedStringArray()
+	for file in ResourceLoader.list_directory(folder):
+		if file.begins_with(prefix) and file.get_extension() == "res":
+			sums.append(file + FileAccess.get_md5(folder.path_join(file)))
+	sums.sort()
+	return "" if sums.is_empty() else "".join(sums).md5_text()
+
+## What keeps this map from being used on a field of [param field_metres], in plain words. Empty when it fits.
+func find_problem(field_metres: Vector2) -> String:
+	if not metres.is_equal_approx(field_metres):
+		return "it was painted for %s x %s m, but the field is %s x %s m" % [metres.x, metres.y, field_metres.x, field_metres.y]
+	if read_heights().is_empty():
+		return "the picture inside the file is damaged"
+	return ""
+
+## Unpack the heights in metres, or nothing when the file is damaged.
+func read_heights() -> PackedFloat32Array:
+	var heights := PackedFloat32Array()
+	var image := Image.new()
+	# Check the signature first. Godot reports its own errors for anything that is not a PNG.
+	if picture.size() < 8 or picture.slice(1, 4).get_string_from_ascii() != "PNG" \
+			or image.load_png_from_buffer(picture) != OK or image.get_size() != size \
+			or image.get_format() != Image.FORMAT_LA8:
+		return heights
+	var steps := image.get_data()
+	heights.resize(size.x * size.y)
+	const STEP_M := SnowSurface.SNOW_MAX_HEIGHT / STEPS
+	for i in heights.size():
+		heights[i] = minf(steps.decode_u16(i * 2) * STEP_M, SnowSurface.SNOW_MAX_HEIGHT)
+	return heights
+
+## Pack heights in metres. [param grid] is the number of heights along X and Z, over a field of [param field_metres].
+func write_heights(heights: PackedFloat32Array, grid: Vector2i, field_metres: Vector2) -> void:
+	assert(heights.size() == grid.x * grid.y)
+	var steps := PackedByteArray()
+	steps.resize(heights.size() * 2)
+	const STEPS_PER_M := STEPS / SnowSurface.SNOW_MAX_HEIGHT
+	for i in heights.size():
+		steps.encode_u16(i * 2, clampi(roundi(heights[i] * STEPS_PER_M), 0, STEPS))
+	# The low and the high byte become grey and alpha, which PNG predicts like one 16-bit value.
+	picture = Image.create_from_data(grid.x, grid.y, false, Image.FORMAT_LA8, steps).save_png_to_buffer()
+	size = grid
+	metres = field_metres
+	emit_changed()
+
+## Heights of [param grid] on another grid over the same field, blended between the nearest four.
+static func resample(heights: PackedFloat32Array, grid: Vector2i, wanted: Vector2i) -> PackedFloat32Array:
+	if grid == wanted:
+		return heights
+	var result := PackedFloat32Array()
+	result.resize(wanted.x * wanted.y)
+	var ratio := Vector2(grid - Vector2i.ONE) / Vector2((wanted - Vector2i.ONE).max(Vector2i.ONE))
+	for z in wanted.y:
+		var row := minf(z * ratio.y, grid.y - 1)
+		var top := int(row) * grid.x
+		var bottom := mini(int(row) + 1, grid.y - 1) * grid.x
+		var down := row - int(row)
+		for x in wanted.x:
+			var column := minf(x * ratio.x, grid.x - 1)
+			var left := int(column)
+			var right := mini(left + 1, grid.x - 1)
+			var across := column - left
+			result[z * wanted.x + x] = lerpf(lerpf(heights[top + left], heights[top + right], across),
+					lerpf(heights[bottom + left], heights[bottom + right], across), down)
+	return result
+
+## The heights as compression, from 0 (full snow) to 1 (bare ground).
+static func to_compression(heights: PackedFloat32Array) -> PackedFloat32Array:
+	var result := heights.duplicate()
+	for i in result.size():
+		result[i] = 1.0 - result[i] / SnowSurface.SNOW_MAX_HEIGHT
+	return result

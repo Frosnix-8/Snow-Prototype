@@ -52,11 +52,13 @@ func reset_all_snow(height: float = 1.0) -> void:
 	for surface in surfaces:
 		surface.reset_collision_heights(compression)
 
-## Start a map from wind drifts. See [method SnowSurface.initialize_drifts] for the shape parameters.
+## Start a map from wind drifts. Surfaces with a [member SnowSurface.starting_snow] start from that instead.
+## See [method SnowSurface.initialize_drifts] for the shape parameters.
 ## Build the atlas once at load time. No persistent noise texture is needed.
 func reset_drifted_snow(noise: FastNoiseLite, height: float, amplitude: float,
 		pitch: float = 5.0, strength: float = 0.0, wavelength: float = 2.8, waves: float = 0.0) -> void:
-	if amplitude <= 0.0:
+	var painted := surfaces.any(func(surface: SnowSurface) -> bool: return not surface.starting_snow.is_empty())
+	if amplitude <= 0.0 and not painted:
 		reset_all_snow(height)
 		SnowComputeManager.publish_initial_atlas()
 		return

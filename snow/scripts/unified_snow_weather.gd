@@ -71,12 +71,12 @@ func _sample_drifts(noise: FastNoiseLite, compression: float, amplitude: float,
 			samples[z * grid.x + x] = compression - amplitude * clampf(drift, -1.0, 1.0)
 	return samples
 
-## Paint drift samples into this field's rectangle of the starting atlas.
-func _draw_drifts(atlas: Image, samples: PackedFloat32Array) -> void:
-	var grid := cells + Vector2i.ONE
+## Paint compression samples into this field's rectangle of the starting atlas. [param grid] is the number of samples
+## along X and Z, which may be finer than the collision.
+func _draw_drifts(atlas: Image, samples: PackedFloat32Array, grid := cells + Vector2i.ONE) -> void:
 	var image := Image.create_from_data(grid.x, grid.y, false, Image.FORMAT_RF, samples.to_byte_array())
 	# Grid endpoints are vertices. Crop the extra half-cell at each edge.
-	var margin := Vector2i((Vector2(pixels.size) / Vector2(cells) * 0.5).round())
+	var margin := Vector2i((Vector2(pixels.size) / Vector2(grid - Vector2i.ONE) * 0.5).round())
 	var extent := pixels.size + margin * 2
 	image.resize(extent.x, extent.y, Image.INTERPOLATE_BILINEAR)
 	atlas.blit_rect(image, Rect2i(margin, pixels.size), pixels.position)
