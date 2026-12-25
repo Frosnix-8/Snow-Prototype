@@ -3,7 +3,7 @@ class_name SnowMap
 extends Resource
 ## The painted snow a field starts a match with. It replaces the random wind drifts of that field.
 ##
-## Paint it with the SnowRoller addon, or build one from code with [method write_heights].[br]
+## Paint it in SnowRoller, the arena builder of Snowballing, or build one from code with [method write_heights].[br]
 ## Heights are metres above the base of the field, from 0 (bare ground) to [constant SnowSurface.SNOW_MAX_HEIGHT].
 ## They sit on the corners of a regular grid, row by row, so the first and last ones lie exactly on the border.[br]
 ## The file holds a lossless picture of the heights in steps of half a millimetre, finer than the snow atlas can show.
