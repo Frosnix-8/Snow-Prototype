@@ -86,6 +86,18 @@ The atlas and the mesh never have the same density. In Arena 2 a texel covers 4.
 
 `SnowSurface.reduced_detail` halves the intervals of every leaf and adds the near ring, so the closest metres have the spacing of `SMOOTH` and the rest half of it. It also reads one sample instead of four for the averages behind crystals and glow.
 
+### Roughness
+
+Roughness follows how uneven the snow is, not whether something disturbed it:
+
+| Snow | Roughness |
+| --- | --- |
+| Pressed and level, such as the floor of a footprint | 0.65, with sparkling facets |
+| Level and not pressed | `fresh_roughness`, 1 turns the sheen off |
+| Steep walls and raised, broken edges | 1 |
+
+The smoothness and sparkle of pressed snow are intentional, because they help players judge depth. The facets also stay on walls. `snow_evenness` uses the slope and the relief that the shader already has, so it needs no texture of its own and works the same on every surface option. As snowfall fills a track, its walls flatten and the matte edge goes away.
+
 In physical snow, `snow-settle.glsl` turns its eight slide directions from round to round so that round craters keep round walls. `snow-rim.glsl` fades out noise too fine for the atlas.
 
 Run `scenes/snow_detail_test.tscn` for pictures on an isolated field. In Snowballing, `tests/snow_surface.tscn` compares the old and new surface in Arena 2 and times each part.

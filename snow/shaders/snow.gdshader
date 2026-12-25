@@ -55,6 +55,9 @@ uniform float detail_albedo_strength : hint_range(0.0, 1.0, 0.05) = 0.3;
 uniform float detail_downward_darkening : hint_range(0.0, 5.0, 0.1) = 0.2;
 group_uniforms crystals;
 uniform float crystal_strength : hint_range(0.0, 1.0) = 1.0;
+group_uniforms fresh_snow;
+// Roughness of even snow, for a soft sheen. 1 turns the sheen off. Uneven snow is always at 1.
+uniform float fresh_roughness : hint_range(0.4, 1.0, 0.01) = 0.72;
 group_uniforms stylized_ice;
 uniform vec3 ice_deep_color : source_color = vec3(0.05, 0.25, 0.65);
 uniform vec3 ice_shallow_color : source_color = vec3(0.85, 0.95, 1.0);
@@ -416,6 +419,13 @@ void vertex() {
 	}
 }
 
+// How even the snow is, from 0 on steep walls and raised, broken edges to 1 on level snow, pressed or not.
+// upright is the cosine of the slope. relief is the height missing to the snow around it, in metres, so it is
+// negative on a raised edge. Wide ranges keep the change soft.
+float snow_evenness(float upright, float relief) {
+	return smoothstep(0.80, 0.96, upright) * smoothstep(-0.10, -0.03, relief);
+}
+
 // Shade snow and exposed ice. Tune crystal_strength for sparkle and normal_blur_radius for the
 // gradient footprint.
 void fragment() {
@@ -471,6 +481,7 @@ void fragment() {
 	vec2 footprint = fwidth(grain);
 	float resolved = 1.0 - smoothstep(0.35, 1.0, max(footprint.x, footprint.y));
 	float packed_snow = 0.0;
+	float relief = 0.0;
 	float facet = 0.0;
 	// Even a full-height neighbourhood cannot reach the relief threshold here.
 	// View-space distance includes vertical separation. Skip four mip-3 taps
@@ -495,7 +506,7 @@ void fragment() {
 		crystal_weight *= 1.0 - smoothstep(64.0, 256.0, dot(VERTEX, VERTEX));
 	}
 	if (max_height - local_height > 0.015 && crystal_weight > 0.0) {
-		float relief = sample_average_snow_height(UV_local, 3.0) - local_height;
+		relief = sample_average_snow_height(UV_local, 3.0) - local_height;
 		packed_snow = smoothstep(0.015, 0.10, relief) * crystal_weight;
 		if (packed_snow * resolved > 0.0) {
 			vec3 seed = fract(floor(grain).xyx * vec3(0.1031, 0.1030, 0.0973));
@@ -506,7 +517,11 @@ void fragment() {
 			NORMAL = normalize(NORMAL + facet * (tangent * tilt.x + binormal * tilt.y));
 		}
 	}
-	ROUGHNESS = mix(mix(1.0, 0.65, packed_snow), 0.16, facet);
+	// Pressed snow is smoother and sparkles on purpose. This helps players judge depth, so keep it.
+	// Roughness follows how uneven the surface is, not whether something disturbed it: the level floor of a
+	// footprint stays smooth, and its broken edge is matte. The slope before fine detail keeps this from flickering.
+	float evenness = snow_evenness(dot(base_normal, VIEW_MATRIX[1].xyz), relief * crystal_weight);
+	ROUGHNESS = mix(mix(1.0, mix(fresh_roughness, 0.65, packed_snow), evenness), 0.16, facet);
 	SPECULAR = mix(0.5, 0.9, facet);
 
 	// Full height saturates the ratio for any valid neighbourhood. Bare ice
