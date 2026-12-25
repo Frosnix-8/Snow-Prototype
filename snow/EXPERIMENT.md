@@ -39,7 +39,7 @@ Pass the optional `displaced` share to a stamp function to change one source.
 - **Collision:** `snow_chunk_batch.gd` groups touching edits into a `Cluster` and does the same on workers with the 0.25 m grid, until nothing moves.
 - **Agreement:** the two are computed separately and can differ. The test allows for it and prints the difference, usually under 0.1 m RMS and up to 0.23 m at single samples. Keep the rules equal on both sides.
 
-Run `snow/scenes/snow_physics_test.tscn` in a window. `-- part=checks`, `sources`, `cost` or `pictures out=/tmp` runs one part. `sources` covers every row above at its real size.
+Run `snow/scenes/snow_physics_test.tscn` in a window. `-- part=checks`, `sources`, `cost` or `pictures out=/tmp` runs one part. `sources` covers every row above at its real size. Every part turns physical snow on itself, whatever the project setting says.
 
 `SnowSurfaceManager.set_physical(enabled)` switches while the game runs, for comparisons. Every peer needs the same value, so leave it alone in a real match. In Snowballing, `tests/snow_practice.tscn` uses it to compare both kinds of snow during a bot match.
 

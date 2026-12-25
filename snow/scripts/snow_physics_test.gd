@@ -45,6 +45,8 @@ func _argument(title: String) -> String:
 
 ## Rims, walls, repeated stamps, borders, refills and workers.
 func _checks() -> void:
+	field.physical = true
+	gpu.physical = true
 	# One crater: lower in the middle, higher around it, less snow in total.
 	await _run(func() -> void: field.compress_by_depth(Vector3(3, 0, 3), 1.0, 5.0))
 	_compare("crater")
