@@ -98,6 +98,16 @@ Roughness follows how uneven the snow is, not whether something disturbed it:
 
 The smoothness and sparkle of pressed snow are intentional, because they help players judge depth. The facets also stay on walls. `snow_evenness` uses the slope and the relief that the shader already has, so it needs no texture of its own and works the same on every surface option. As snowfall fills a track, its walls flatten and the matte edge goes away.
 
+### Grain of broken snow
+
+`broken_snow_grain` gives uneven snow fine grain, because roughness alone barely shows on it. It is computed noise, so it needs no texture. The grain fades out while a pixel grows from 3 to 9 mm on the snow, which happens within a few metres of the camera. `broken_grain` sets its strength: 1 by default, 0 turns it off.
+
+### Coat of fresh snow
+
+An icy sheen on untouched snow. `SnowSurfaceManager.fresh_coat` sets its strength on every surface, also on those added later: 0 is off, 0.4 is subtle and 0.8 is strong. The addon starts at 0 and the game decides the value. `fresh_snow_coat` in `snow.gdshader` limits the coat to thick, level snow that is not pressed and to flat viewing angles.
+
+The coat sharpens the highlight that the snow already has. Godot's `CLEARCOAT` adds a second highlight that every light has to compute, which could cost most at night under eight spotlights. The surface test has a variant with it for comparison. Above a strength of 0.4 the highlight becomes wider and softer instead of sharper (`COAT_NARROWEST` and `COAT_WIDENING`). Without this limit, a strength of 0.6 at dusk turned about 0.25% of a wide view pure white, against 0.03% with it and 0.07% at 0.4. Thin snow has no coat, which keeps it out of the middle of wide craters.
+
 In physical snow, `snow-settle.glsl` turns its eight slide directions from round to round so that round craters keep round walls. `snow-rim.glsl` fades out noise too fine for the atlas.
 
 Run `scenes/snow_detail_test.tscn` for pictures on an isolated field. In Snowballing, `tests/snow_surface.tscn` compares the old and new surface in Arena 2 and times each part.

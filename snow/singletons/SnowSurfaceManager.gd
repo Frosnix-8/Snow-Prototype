@@ -14,6 +14,15 @@ var surfaces: Array[SnowSurface] = []
 var blizzard_active : bool = false
 ## Normalized height gained per second during a storm.
 var blizzard_accumulation_rate : float = 0.1
+## Strength of the icy sheen on untouched snow, from 0 (none) to 1. Every surface shows it, also those added later.
+## Only for looks. The game decides when it changes.
+var fresh_coat := 0.0:
+	set(value):
+		if value == fresh_coat:
+			return
+		fresh_coat = value
+		for surface in surfaces:
+			surface.show_fresh_coat(value)
 ## Print each full reset of the snow.
 @export var debug_print := false
 ## Widest stamp in metres that another peer may send. A scoop, the largest one in play, sends 6.
@@ -25,9 +34,10 @@ func is_remote_stamp_plausible(world_position: Vector3, collision_height: float,
 	return world_position.is_finite() and is_finite(collision_height) \
 		and diameter > 0.0 and diameter <= MAX_REMOTE_STAMP_DIAMETER
 
-## Add a surface to [member surfaces].
+## Add a surface to [member surfaces] and give it the current [member fresh_coat].
 func register_surface(surface: SnowSurface) -> void:
 	surfaces.append(surface)
+	surface.show_fresh_coat(fresh_coat)
 
 ## Remove a surface from [member surfaces].
 func unregister_surface(surface: SnowSurface) -> void:

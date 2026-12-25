@@ -77,6 +77,14 @@ uniform float crystal_strength : hint_range(0.0, 1.0) = 1.0;
 group_uniforms fresh_snow;
 // Roughness of even snow, for a soft sheen. 1 turns the sheen off. Uneven snow is always at 1.
 uniform float fresh_roughness : hint_range(0.4, 1.0, 0.01) = 0.72;
+// Icy sheen of untouched snow at flat viewing angles. Raising it makes the highlight brighter, and above COAT_NARROWEST
+// also wider: 0.4 is subtle, 0.8 is strong, and 0 turns it off. The game sets it through SnowSurfaceManager.fresh_coat.
+// See fresh_snow_coat.
+uniform float fresh_coat : hint_range(0.0, 1.0, 0.01) = 0.0;
+group_uniforms broken_snow;
+// Fine grain on steep walls and broken edges near the camera. Raising it makes them look rougher and a little darker,
+// lowering it smoother, and 0 turns it off. See broken_snow_grain.
+uniform float broken_grain : hint_range(0.0, 1.0, 0.05) = 1.0;
 group_uniforms stylized_ice;
 // Colour of deep, untouched snow.
 uniform vec3 ice_deep_color : source_color = vec3(0.05, 0.25, 0.65);
@@ -468,6 +476,88 @@ float snow_evenness(float upright, float relief) {
 	return smoothstep(0.80, 0.96, upright) * smoothstep(-0.10, -0.03, relief);
 }
 
+// ============ MAIN: grain of broken snow ============
+// Metres that one repeat covers at a detail scale of 1, the TILE_SIZE of the snow scripts.
+const float DETAIL_TILE = 6.0;
+// Width of the small grains in metres.
+const float GRAIN_SIZE = 0.008;
+// Width of the lumps they form in metres.
+const float LUMP_SIZE = 0.03;
+// Width of a pixel on the snow in metres at which the grain starts to fade.
+const float GRAIN_FADE_START = 0.003;
+// Width at which it is gone. Raising it shows grain farther away, but it may shimmer there.
+const float GRAIN_FADE_END = 0.009;
+// How far the grain tilts the light. Raising it makes sunlit walls rougher.
+const float GRAIN_TILT = 0.35;
+// How much darker the hollows between the grains are. Raising it shows the grain more in the shade.
+const float GRAIN_SHADE = 0.3;
+
+// Random number from 0 to 1 for each whole cell.
+float grain_cell(vec3 cell) {
+	vec3 seed = fract(mod(cell, 1024.0) * vec3(0.1031, 0.1030, 0.0973));
+	seed += dot(seed, seed.yzx + 33.33);
+	return fract((seed.x + seed.y) * seed.z);
+}
+
+// Smooth noise at place, counted in cells. x and y are its slope along the ground and z its value from 0 to 1.
+vec3 grain_noise(vec3 place) {
+	vec3 cell = floor(place);
+	vec3 f = place - cell;
+	vec3 u = f * f * (3.0 - 2.0 * f);
+	vec2 du = 6.0 * f.xy * (1.0 - f.xy);
+	vec4 low = vec4(grain_cell(cell), grain_cell(cell + vec3(1, 0, 0)), grain_cell(cell + vec3(0, 1, 0)), grain_cell(cell + vec3(1, 1, 0)));
+	cell.z += 1.0;
+	vec4 high = vec4(grain_cell(cell), grain_cell(cell + vec3(1, 0, 0)), grain_cell(cell + vec3(0, 1, 0)), grain_cell(cell + vec3(1, 1, 0)));
+	vec4 c = mix(low, high, u.z);
+	return vec3(du * vec2(mix(c.y - c.x, c.w - c.z, u.y), mix(c.z - c.x, c.w - c.y, u.x)),
+			mix(mix(c.x, c.y, u.x), mix(c.z, c.w, u.x), u.y));
+}
+
+// Sideways tilt of the grain in xy and how much it darkens the snow, from 0 to 1, in z.
+// tile_uv counts DETAIL_TILE steps over the ground, height is in metres and evenness comes from snow_evenness.
+// The noise fills space, so it does not stretch down steep walls. Grain disappears before it is smaller than a pixel,
+// so it cannot shimmer, and level or distant snow skips the noise.
+// Call it outside of branches, because it takes derivatives.
+vec3 broken_snow_grain(vec2 tile_uv, float height, float evenness) {
+	vec3 place = vec3(tile_uv * DETAIL_TILE, height);
+	float pixel_width = max(length(dFdx(place)), length(dFdy(place)));
+	float strength = broken_grain * (1.0 - evenness) * (1.0 - smoothstep(GRAIN_FADE_START, GRAIN_FADE_END, pixel_width));
+	if (strength <= 0.0) {
+		return vec3(0.0);
+	}
+	vec3 grain = mix(grain_noise(place / LUMP_SIZE), grain_noise(place / GRAIN_SIZE), 0.5);
+	return strength * vec3(-grain.xy * GRAIN_TILT, (1.0 - grain.z) * GRAIN_SHADE);
+}
+
+// ============ MAIN: coat of fresh snow ============
+// Roughness of fully coated snow. Lowering it narrows the highlight.
+const float COAT_ROUGHNESS = 0.3;
+// Reflectance of fully coated snow. Raising it brightens the highlight.
+const float COAT_SPECULAR = 0.8;
+// Strength at which the highlight is narrowest. A stronger coat widens and softens it instead, so that wet snow under
+// a low sun does not get a bigger pure white patch. Weaker coats are not affected. 1 turns this limit off.
+const float COAT_NARROWEST = 0.4;
+// How fast the highlight widens above that strength. 0 keeps it as narrow as it is there.
+const float COAT_WIDENING = 1.4;
+// Height in metres below which snow has no coat, because something dug it out.
+const float COAT_THIN = 0.15;
+// Height from which it has the whole coat. Untouched snow is higher almost everywhere.
+const float COAT_THICK = 0.45;
+
+// Weight of the icy sheen, from 0 to 1. pressed is 1 on the floor of tracks and facing is the cosine between the
+// smooth surface and the view. The coat sharpens the highlight the snow already has. CLEARCOAT would add a second
+// highlight for every light instead. Looking down at the snow leaves it dull, so that it does not look wet.
+float fresh_snow_coat(float evenness, float pressed, float facing) {
+	float flat_view = 1.0 - clamp(facing, 0.0, 1.0);
+	return fresh_coat * evenness * (1.0 - pressed) * flat_view * flat_view;
+}
+
+// Share of COAT_ROUGHNESS in the roughness for a weight of the coat. It rises with the weight up to COAT_NARROWEST and
+// falls again above it. A weight above about 0.69 gives less than 0, which is rougher than snow without a coat.
+float coat_narrowing(float coat) {
+	return min(coat, COAT_NARROWEST) - COAT_WIDENING * max(coat - COAT_NARROWEST, 0.0);
+}
+
 // Shade snow and exposed ice. Tune crystal_strength for sparkle and normal_blur_radius for the
 // gradient footprint.
 void fragment() {
@@ -490,7 +580,8 @@ void fragment() {
 	float compression = rebuilt ? surface.z : snow_depth(UV_local, 0.0);
 	float height_fraction = 1.0 - clamp(compression, 0.0, 1.0);
 	float local_height = height_fraction * max_height;
-	vec2 detail_uv = (patch_extent.x > 0.0 ? (UV_local - surface_bounds.xy) * detail_repeats : UV) * detail_scale;
+	vec2 tile_uv = patch_extent.x > 0.0 ? (UV_local - surface_bounds.xy) * detail_repeats : UV;
+	vec2 detail_uv = tile_uv * detail_scale;
 	// Reconstruct blue for two-channel compressed normal maps.
 	vec2 detail_xy = texture(detail_normal_tex, detail_uv).rg * 2.0 - 1.0;
 	float detail_z = sqrt(max(1.0 - dot(detail_xy, detail_xy), 0.0));
@@ -547,9 +638,12 @@ void fragment() {
 	if (fade_distant_crystals) {
 		crystal_weight *= 1.0 - smoothstep(64.0, 256.0, dot(VERTEX, VERTEX));
 	}
-	if (max_height - local_height > 0.015 && crystal_weight > 0.0) {
+	// Pressed snow without the fade of the crystals. Only the coat needs it far away.
+	float pressed = 0.0;
+	if (max_height - local_height > 0.015 && (crystal_weight > 0.0 || fresh_coat > 0.0)) {
 		relief = sample_average_snow_height(UV_local, 3.0) - local_height;
-		packed_snow = smoothstep(0.015, 0.10, relief) * crystal_weight;
+		pressed = smoothstep(0.015, 0.10, relief);
+		packed_snow = pressed * crystal_weight;
 		if (packed_snow * resolved > 0.0) {
 			vec3 seed = fract(floor(grain).xyx * vec3(0.1031, 0.1030, 0.0973));
 			seed += dot(seed, seed.yxz + 33.33);
@@ -565,6 +659,17 @@ void fragment() {
 	float evenness = snow_evenness(dot(base_normal, VIEW_MATRIX[1].xyz), relief * crystal_weight);
 	ROUGHNESS = mix(mix(1.0, mix(fresh_roughness, 0.65, packed_snow), evenness), 0.16, facet);
 	SPECULAR = mix(0.5, 0.9, facet);
+
+	vec3 broken = broken_snow_grain(tile_uv, local_height, evenness);
+	NORMAL = normalize(NORMAL + tangent * broken.x + binormal * broken.y);
+	// Hollows between the grains also stay darker in the shade, where the normal alone shows little.
+	ALBEDO *= 1.0 - broken.z;
+
+	// The middle of a wide crater is no lower than the snow around it, but there is little snow left on the ground.
+	pressed = max(pressed, 1.0 - smoothstep(COAT_THIN, COAT_THICK, local_height));
+	float coat = fresh_snow_coat(evenness, pressed, dot(base_normal, VIEW));
+	ROUGHNESS = mix(ROUGHNESS, COAT_ROUGHNESS, coat_narrowing(coat));
+	SPECULAR = mix(SPECULAR, COAT_SPECULAR, coat);
 
 	// Full height saturates the ratio for any valid neighbourhood. Bare ice
 	// has no glow. Keep implicit detail derivatives above this branch.

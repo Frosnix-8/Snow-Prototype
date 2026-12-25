@@ -127,6 +127,10 @@ func _apply_smooth_surface() -> void:
 	_bind_cached_slopes(reads_slopes and not smooth_surface)
 	material.set_shader_parameter("vertex_spacing", _vertex_spacing_curve())
 
+## Hand the strength of the sheen to this field's material.
+func show_fresh_coat(strength: float) -> void:
+	material.set_shader_parameter("fresh_coat", strength)
+
 ## Let the shader read the slope cache, or stop it. The first use of the cache creates its texture.
 func _bind_cached_slopes(cached: bool) -> void:
 	if cached:
