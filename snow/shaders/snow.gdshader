@@ -31,6 +31,8 @@ instance uniform vec2 patch_extent = vec2(0.0);
 instance uniform vec4 surface_bounds = vec4(0.0, 0.0, 1.0, 1.0);
 // Pin only the exterior vertex ring to compression 1, never internal LOD edges.
 instance uniform bool snap_border = false;
+// Radius of the four corners in metres. Zero leaves the field a rectangle.
+instance uniform float corner_radius = 0.0;
 // Fine intervals per neighbouring segment on the left, right, top and bottom.
 instance uniform vec4 edge_strides = vec4(1.0);
 // Number of intervals along a leaf edge, used to locate matching coarse vertices.
@@ -154,6 +156,7 @@ varying flat vec3 displacement_up;
 // with their separate normals. UnifiedSnow sets it from SnowSurface.surface_detail.
 uniform bool smooth_surface = false;
 #include "res://addons/dynamic-interactible-snow/snow/shaders/snow_surface.gdshaderinc"
+#include "res://addons/dynamic-interactible-snow/snow/shaders/snow_outline.gdshaderinc"
 
 
 // Zero means the surface needs dynamic clamping (legacy or small atlas region).
@@ -453,6 +456,16 @@ void vertex() {
 		}
 	}
 	VERTEX.xz += patch_center;
+	float outline_share = 1.0;
+	if (corner_radius > 0.0) {
+		// Vertices in a cut corner move onto its arc. Texture coordinates follow, so nothing is stretched.
+		vec2 metres = (surface_bounds.zw - surface_bounds.xy) / patch_extent * leaf_size;
+		vec2 place = snow_inside_outline(VERTEX.xz, metres, corner_radius);
+		UV += (place - VERTEX.xz) / leaf_size;
+		UV2 = UV;
+		VERTEX.xz = place;
+		outline_share = snow_outline_share(place, metres, corner_radius);
+	}
 	vec2 UV_local = (UV * (patch_extent.x > 0.0 ? patch_extent : vec2(tile_scale))) + UV_local_coordinates;
 	vec3 local_up = normalize(world_to_local[1].xyz);
 	displacement_up = local_up;
@@ -467,7 +480,7 @@ void vertex() {
 			vec3 offset_m = VERTEX - (world_to_local * MAIN_CAM_INV_VIEW_MATRIX[3]).xyz;
 			final_height = morph_height(UV_local, offset_m, minimum_lod);
 		}
-		VERTEX += local_up * final_height;
+		VERTEX += local_up * final_height * outline_share;
 	}
 
 	if (preview_compression < 0.0 && !smooth_surface && (use_vertex_normals || prototype_smooth_vertex_normal) && update_normal_on_vertex_displace) {

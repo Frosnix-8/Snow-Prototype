@@ -102,6 +102,7 @@ func _make_patch(level: int) -> MeshInstance3D:
 		patch.gi_mode = GeometryInstance3D.GI_MODE_STATIC
 	patch.set_instance_shader_parameter("surface_bounds", Vector4(region.position.x, region.position.y, region.end.x, region.end.y))
 	patch.set_instance_shader_parameter("snap_border", snap_border)
+	patch.set_instance_shader_parameter("corner_radius", Outline.usable_radius(metres, corner_radius))
 	patch.set_instance_shader_parameter("patch_segments", Vector2(segments))
 	patch.set_instance_shader_parameter("detail_repeats", metres / TILE_SIZE / region.size)
 	patch.set_instance_shader_parameter("baked_ambient_fill", baked_ambient_fill if lightmap_instance.is_valid() else 0.0)
@@ -305,7 +306,7 @@ func _update_shadow_caster(patch: MeshInstance3D, caster: MeshInstance3D, level:
 	var counts := Vector2(coarse.subdivide_width + 1, coarse.subdivide_depth + 1)
 	caster.mesh = coarse
 	caster.custom_aabb = patch.custom_aabb
-	for parameter in [&"surface_bounds", &"snap_border", &"leaf_size", &"patch_extent", &"patch_center", &"UV_local_coordinates"]:
+	for parameter in [&"surface_bounds", &"snap_border", &"corner_radius", &"leaf_size", &"patch_extent", &"patch_center", &"UV_local_coordinates"]:
 		caster.set_instance_shader_parameter(parameter, patch.get_instance_shader_parameter(parameter))
 	caster.set_instance_shader_parameter("patch_segments", counts)
 	caster.set_instance_shader_parameter("edge_strides", strides)

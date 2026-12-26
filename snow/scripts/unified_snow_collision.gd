@@ -20,6 +20,8 @@ const BACKGROUND_INTERVAL := 8
 var shapes: Dictionary[Vector2i, HeightMapShape3D] = {}
 ## Stable chunk coordinates map to persistent sample buffers.
 var chunks: Dictionary[Vector2i, Batch.Chunk] = {}
+## Collision samples that rounded corners lower or remove, for the chunks that have any. Empty without rounded corners.
+var outlines: Dictionary[Vector2i, ChunkOutline] = {}
 ## Edits waiting for a worker batch, in order. A stamp is [code]{stamp: Vector4, bounds: Rect2i}[/code] in grid
 ## cells and snowfall is [code]{snowfall: float}[/code].
 var queued_edits: Array[Dictionary] = []
@@ -52,6 +54,24 @@ var published_heights: PackedFloat32Array:
 			_published_cache = _read_published_heights()
 		return _published_cache
 var _published_cache: PackedFloat32Array
+
+## The part of a rounded outline that crosses one chunk. Only the uploaded shape follows it. Edits and snowfall also
+## reach the snow in a cut corner, where nobody can see or touch it.
+class ChunkOutline:
+	## Samples that keep only a part of their height, and that part.
+	var indices := PackedInt32Array()
+	var shares := PackedFloat32Array()
+	## Samples without any snow around them.
+	var holes := PackedInt32Array()
+
+	## Copy [param heights] with the outline applied.
+	func apply(heights: PackedFloat32Array) -> PackedFloat32Array:
+		var result := heights.duplicate()
+		for i in indices.size():
+			result[indices[i]] *= shares[i]
+		for index in holes:
+			result[index] = NAN
+		return result
 
 ## Drop unfinished work before the chunks disappear.
 func _exit_tree() -> void:
@@ -98,6 +118,28 @@ func _build_shapes() -> void:
 			add_child(node)
 			shapes[origin / chunk_cells] = shape
 			chunks[origin / chunk_cells] = Batch.Chunk.new(origin, size + Vector2i.ONE, bounds, SNOW_MAX_HEIGHT / spacing)
+	if corner_radius > 0.0:
+		_find_outlines()
+
+## Note for each chunk which samples lie on the sloping edge or outside of the rounded corners.
+func _find_outlines() -> void:
+	var radius := Outline.usable_radius(metres, corner_radius)
+	# Every cell that the outline crosses needs all its corners, and none lies farther out than a cell is wide.
+	var cell_diagonal := spacing * sqrt(2.0)
+	for key in chunks:
+		var chunk := chunks[key]
+		var outline := ChunkOutline.new()
+		for z in chunk.size.y:
+			for x in chunk.size.x:
+				var place := Vector2(chunk.origin + Vector2i(x, z)) * spacing - metres * 0.5
+				var inside := Outline.distance(place, metres, radius)
+				if inside < -cell_diagonal:
+					outline.holes.append(z * chunk.size.x + x)
+				elif inside < Outline.EDGE_M:
+					outline.indices.append(z * chunk.size.x + x)
+					outline.shares.append(maxf(inside, 0.0) / Outline.EDGE_M)
+		if not outline.indices.is_empty() or not outline.holes.is_empty():
+			outlines[key] = outline
 
 ## A reset is a barrier. Discard old results before replacing all buffers.
 func reset_collision_heights(value: float) -> void:
@@ -449,6 +491,8 @@ func _upload_heights(key: Vector2i) -> void:
 	var side := shape.map_width
 	var chunk := chunks[key]
 	var samples := chunk.collision_heights()
+	if outlines.has(key):
+		samples = outlines[key].apply(samples)
 	var width := chunk.size.x
 	if width < side:
 		var padded := PackedFloat32Array()
@@ -466,7 +510,7 @@ func _upload_heights(key: Vector2i) -> void:
 		samples.append_array(tail)
 	shape.map_data = samples
 
-## Assemble the heights of every chunk into one grid.
+## Assemble the heights of every chunk into one grid. Holes count as height 0.
 func _read_published_heights() -> PackedFloat32Array:
 	var result := PackedFloat32Array()
 	var pitch := cells.x + 1
@@ -479,7 +523,8 @@ func _read_published_heights() -> PackedFloat32Array:
 		for z in chunk.size.y:
 			var row: int = (chunk.origin.y + z) * pitch + chunk.origin.x
 			for x in width:
-				result[row + x] = published[z * stride + x] * spacing
+				var height := published[z * stride + x]
+				result[row + x] = 0.0 if is_nan(height) else height * spacing
 	return result
 
 #endregion

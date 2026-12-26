@@ -121,6 +121,7 @@ Instance `snow/scenes/unified_snow.tscn` for either a field or a snippet. Use un
 | Property | Meaning |
 | --- | --- |
 | metres | Physical X/Z size centered on the body. Use positive multiples of spacing. |
+| corner_radius | Rounds the four corners of the field, in metres, up to half its shorter side. 0 keeps the rectangle. Snow, shadow, collision, snowfall and edits all end at the round corner. |
 | texels_per_square_metre | Set a positive density for each field or snippet. Each requested dimension is rounded up to a whole pixel. Zero retains the old pixel reservation, which defaults to the full atlas. |
 | protect_density | Preserve this surface’s requested density when space runs out. May be enabled on several surfaces. |
 | pixels, effective_density | Runtime rectangle with exclusive end and actual texels per square metre. The stored pixels property still loads old scenes. |

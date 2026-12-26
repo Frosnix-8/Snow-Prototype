@@ -8,6 +8,8 @@ extends "snow_surface.gd"
 
 ## Startup planner shared by the entering surfaces.
 const Layout = preload("snow_atlas_layout.gd")
+## Shape of rounded corners.
+const Outline = preload("snow_outline.gd")
 ## Group populated before the first child becomes ready, including nested siblings.
 const LAYOUT_GROUP := &"_unified_snow_atlas"
 
@@ -52,6 +54,13 @@ var texels_per_metre: float:
 @export_storage var pixels := Rect2i()
 ## Force the outer row of vertices and collision samples to the base plane.
 @export var snap_border := false
+## Radius of the four corners in metres, up to half the shorter side. 0 leaves the field a rectangle. Above 0, the
+## whole edge also slopes down to the base plane, over half a metre.
+@export_range(0.0, 40.0, 0.1, "or_greater", "suffix:m") var corner_radius := 0.0:
+	set(value):
+		corner_radius = value
+		if Engine.is_editor_hint() and is_node_ready():
+			_update_editor_mesh()
 ## Source shader parameters are copied once, including custom art settings.
 @export var source_material: ShaderMaterial = preload("../snow meshes/snow-shader-material.tres"):
 	set(value):
@@ -194,6 +203,7 @@ func _update_editor_mesh() -> void:
 		_update_editor_material()
 	editor_plane.size = size
 	editor_plane.center_offset.y = lightmap_height
+	snow_mesh.mesh = editor_plane if corner_radius <= 0.0 else _round_editor_plane()
 	snow_mesh.custom_aabb = AABB(
 		Vector3(-size.x * 0.5, lightmap_height, -size.y * 0.5),
 		Vector3(size.x, 0, size.y)
@@ -201,9 +211,39 @@ func _update_editor_mesh() -> void:
 	snow_mesh.set_instance_shader_parameter("preview_compression", 1.0 - lightmap_height / SNOW_MAX_HEIGHT)
 	snow_mesh.set_instance_shader_parameter("detail_repeats", size / TILE_SIZE)
 
+## [member editor_plane] without its corners, so that the baker lets light through where no snow lies. Every place keeps the
+## lightmap coordinate that it has on the whole plane, because the game reads the lightmap as if the corners were there.
+func _round_editor_plane() -> ArrayMesh:
+	var plane := editor_plane.get_mesh_arrays()
+	var first: Vector3 = plane[Mesh.ARRAY_VERTEX][0]
+	var last: Vector3 = plane[Mesh.ARRAY_VERTEX][-1]
+	# The first corner of a PlaneMesh lies at +X and +Z and has the texture coordinate (1, 1).
+	var first_uv2: Vector2 = plane[Mesh.ARRAY_TEX_UV2][0]
+	var last_uv2: Vector2 = plane[Mesh.ARRAY_TEX_UV2][-1]
+	var outline := Outline.polygon(editor_plane.size, Outline.usable_radius(editor_plane.size, corner_radius))
+	var tool := SurfaceTool.new()
+	tool.begin(Mesh.PRIMITIVE_TRIANGLES)
+	tool.set_normal(Vector3.UP)
+	tool.set_tangent(Plane(1, 0, 0, 1))
+	for place in outline:
+		var share := (place - Vector2(first.x, first.z)) / Vector2(last.x - first.x, last.z - first.z)
+		tool.set_uv(Vector2.ONE - share)
+		tool.set_uv2(first_uv2 + share * (last_uv2 - first_uv2))
+		tool.add_vertex(Vector3(place.x, first.y, place.y))
+	for corner in range(1, outline.size() - 1):
+		tool.add_index(0)
+		tool.add_index(corner)
+		tool.add_index(corner + 1)
+	tool.set_material(editor_plane.material)
+	var mesh := tool.commit()
+	mesh.lightmap_size_hint = editor_plane.lightmap_size_hint
+	return mesh
+
 ## Apply the preview material.
 func _update_editor_material() -> void:
 	editor_plane.material = source_material
+	if snow_mesh.mesh is ArrayMesh:
+		snow_mesh.mesh.surface_set_material(0, source_material)
 
 ## Preview the same atlas packing used at startup, without reserving any pixels.
 func _print_editor_texture_resolution() -> void:
