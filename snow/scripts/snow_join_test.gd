@@ -4,7 +4,7 @@ extends Node3D
 ## Two joined fields receive the edits of the game, always through the first of them as callers do. A single larger field
 ## receives the same edits, and the snow of both must look and carry alike. Straight, turned and rounded joins are
 ## checked, with plain and with physical snow.[br]
-## It needs a rendering device. Add [code]-- part=checks[/code] or [code]cost[/code] to run one part.
+## It needs a rendering device. Add [code]-- part=checks[/code], [code]paths[/code] or [code]cost[/code] to run one part.
 
 const Field := preload("../scenes/unified_snow.tscn")
 ## Compression before the edits, so the snow starts one metre deep.
@@ -32,6 +32,23 @@ const PHYSICAL_ERROR := Vector2(0.2, 0.1)
 ## Largest share by which the snow in the compared range may differ from the single field with physical snow.
 const VOLUME_ERROR := 0.02
 
+## Width in metres of the path that a Diggerball presses, path_width in Snowball.json of the game.
+const PATH_WIDTH := 4.0
+## Fields under a Diggerball path, as place and size in metres, and the ends of the path of the middle of the ball.
+const PATHS := {
+	"one field, ball outside of it": [[Vector3(-5, 0, 0), Vector2(10, 16)], Vector3(0.5, 2.3, -6), Vector3(0.5, 2.3, 6)],
+	"joined, ball outside the first": [[Vector3(-5, 0, 0), Vector2(10, 16), Vector3(4.9, 0, 0), Vector2(10, 16)],
+			Vector3(0.5, 2.3, -6), Vector3(0.5, 2.3, 6)],
+	"gap of 1 m, ball in the gap": [[Vector3(-5, 0, 0), Vector2(10, 16), Vector3(6, 0, 0), Vector2(10, 16)],
+			Vector3(0.5, 2.3, -6), Vector3(0.5, 2.3, 6)],
+	"gap wider than the ball": [[Vector3(-5, 0, 0), Vector2(10, 16), Vector3(10, 0, 0), Vector2(10, 16)],
+			Vector3(-3, 2.3, -6), Vector3(9, 2.3, 6)],
+	"corner of four": [[Vector3.ZERO, Vector2(24, 24), Vector3(23.5, 0, 0), Vector2(24, 24), Vector3(0, 0, 23.5), Vector2(24, 24),
+			Vector3(23.5, 0, 23.5), Vector2(24, 24)], Vector3(6, 2.3, 7), Vector3(18, 2.3, 17)],
+	"two floors of two fields": [[Vector3(-5, 0, 0), Vector2(10, 16), Vector3(4.9, 0, 0), Vector2(10, 16), Vector3(-5, 1, 2), Vector2(10, 8),
+			Vector3(4.9, 1, 2), Vector2(10, 8)], Vector3(-6.2, 2.3, -4.1), Vector3(6, 2.3, 6)],
+}
+
 ## Position, turn in degrees and corner radius of the second field per kind of join. The first field ends at x = 0.25.
 const JOINS := {
 	"straight": [Vector3(7.75, 0, 0), 0.0, 0.0],
@@ -54,7 +71,7 @@ var _reference: SnowSurface
 func _ready() -> void:
 	_gpu = SnowComputeManager
 	_gpu.set_process(false)
-	var parts: Dictionary[String, Callable] = {"checks": _check_joins, "cost": _measure_cost}
+	var parts: Dictionary[String, Callable] = {"checks": _check_joins, "paths": _check_paths, "cost": _measure_cost}
 	var wanted := ""
 	for argument in OS.get_cmdline_user_args():
 		if argument.begins_with("part="):
@@ -93,11 +110,22 @@ func _edits() -> Dictionary[String, Callable]:
 			for i in 60:
 				field.add_snow(at, 5.0, 0.2),
 	}
+	edits["dug path"] = func(field: SnowSurface, at: Vector3) -> void:
+		for i in 25:
+			_dig(at + Vector3(i * 0.5 - 6.0, 2.3, i * 0.2 - 2.4), [_reference] if field == _reference else [_first, _second])
 	# Craters that end near the join, where one field may see no more of them than the rim.
 	for aside: float in [2.4, 2.0, 1.7, 1.4]:
 		edits["crater %.1f m aside" % aside] = func(field: SnowSurface, at: Vector3) -> void:
 			field.dig_crater(at - Vector3(aside, 0, 0), 3.4, 1.0)
 	return edits
+
+## Press one step of a Diggerball path as the game does, in _dig_path of snowball4.gd. [param point] is the middle of the
+## ball. Only the listed fields can be called.
+func _dig(point: Vector3, fields: Array) -> void:
+	var reached := SnowSurfaceManager.get_surfaces_in_radius(point, PATH_WIDTH * 0.5)
+	reached.assign(reached.filter(func(field: SnowSurface) -> bool: return field in fields))
+	for field in SnowSurfaceManager.get_separate_surfaces(reached, point, PATH_WIDTH):
+		field.compress_to_height(point, point.y - PATH_WIDTH * 0.5, PATH_WIDTH)
 
 func _make_fields(join: String) -> void:
 	var form: Array = JOINS[join]
@@ -236,6 +264,64 @@ func _check(condition: bool, text: String) -> void:
 	if not condition:
 		_failures += 1
 		print("JOIN FAILED ", text)
+
+#endregion
+#region Diggerball paths
+# ============ MAIN: a path reaches every field once ============
+
+## Dig a path over every layout of [constant PATHS], with the fields listed in several orders as peers may have them. The
+## snow must be the one that every field has after exactly one stamp of its own per step.
+func _check_paths() -> void:
+	for title: String in PATHS:
+		var form: Array = PATHS[title]
+		for i in range(0, form[0].size(), 2):
+			_make_field(form[0][i], form[0][i + 1], 0.0, 0.0)
+		await _enter_fields()
+		var order := SnowSurfaceManager.surfaces.duplicate()
+		for physical: bool in [false, true]:
+			var expected := await _dig_all(order, form, physical, _dig_each)
+			_check(expected != await _dig_all(order, form, physical, func(_point: Vector3, _fields: Array) -> void: pass), title + ": the path leaves a mark")
+			for turn in order.size():
+				for backwards: bool in [false, true]:
+					SnowSurfaceManager.surfaces.assign(order.slice(turn) + order.slice(0, turn))
+					if backwards:
+						SnowSurfaceManager.surfaces.reverse()
+					var found := await _dig_all(order, form, physical, _dig)
+					_check(found == expected, "%s, %s, order %d%s: every field gets each stamp once" % [title,
+							"physical" if physical else "plain", turn, " backwards" if backwards else ""])
+			print("JOIN PATH %-31s %s" % [title, "physical" if physical else "plain"])
+			SnowSurfaceManager.surfaces.assign(order)
+		await _free_fields()
+
+## Dig a path from fresh snow with [param step], which gets the middle of the ball and the fields. Returns the
+## collision heights of all fields in the order of [param fields], and the number of stamps for the atlas at the end.
+func _dig_all(fields: Array, form: Array, physical: bool, step: Callable) -> PackedFloat32Array:
+	_gpu.physical = physical
+	for field: SnowSurface in fields:
+		field.physical = physical
+	SnowSurfaceManager.reset_all_snow(START)
+	_gpu.pending_stamps.clear()
+	for i in 13:
+		step.call(form[1].lerp(form[2], i / 12.0), fields)
+	var found := PackedFloat32Array()
+	var stamps: int = _gpu.pending_stamps.size()
+	for tick in 60:
+		for field: SnowSurface in fields:
+			field._physics_process(1.0 / 60.0)
+	for field: SnowSurface in fields:
+		field.publish_collision_now()
+		found.append_array(field.published_heights)
+	found.append(stamps)
+	_gpu.pending_stamps.clear()
+	await get_tree().process_frame
+	return found
+
+## The expected snow: stamp each field that the ball reaches by itself.
+func _dig_each(point: Vector3, _fields: Array) -> void:
+	for field in SnowSurfaceManager.get_surfaces_in_radius(point, PATH_WIDTH * 0.5):
+		var low := point.y - PATH_WIDTH * 0.5 - field.position.y
+		field._stamp_here(point, PATH_WIDTH, clampf(1.0 - low / SnowSurface.SNOW_MAX_HEIGHT, 0.0, 1.0), SnowSurface.StampMode.BOTH, false,
+				field.Physics.DISPLACED_SHARE)
 
 #endregion
 #region Cost

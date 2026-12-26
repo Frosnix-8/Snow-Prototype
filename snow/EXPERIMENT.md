@@ -201,7 +201,9 @@ The snow of a field drops to its base in the outermost row, so two fields that o
 
 `_spread_stamp` in `unified_snow_stamps.gd` then keeps them equal. It gives each edit to every other field that is level with the edited one and lies under the circle. Fields count as level when their ground differs by at most 0.02 m at the place of the edit. Each field cuts the circle off at its own border, and piles up only the snow it lost itself, so the rim of physical snow is not doubled. Callers edit one field and must not spread an edit themselves.
 
-Run `scenes/snow_join_test.tscn` after a change. It needs a rendering device and compares a pair of joined fields with one large field: straight, turned and rounded, with plain and physical snow. `-- part=cost` measures the time per edit. On an M5 Pro an edit takes 1.5 µs with one field in the scene, 2.0 µs with a second field above it, and 3.7 µs across a join.
+A Diggerball can dig on several floors at once. `_dig_path` in `snowball4.gd` of the game is responsible for the floors: it calls one field on each, picked by `SnowSurfaceManager.get_separate_surfaces`. The addon is responsible for all level neighbours of that field, also across a gap and when the ball is just outside the called field.
+
+Run `scenes/snow_join_test.tscn` after a change. It needs a rendering device and compares a pair of joined fields with one large field: straight, turned and rounded, with plain and physical snow. `-- part=paths` checks a Diggerball path over fields that touch, leave a gap or lie on several floors, in every order of the fields. `-- part=cost` measures the time per edit. On an M5 Pro an edit takes 1.5 µs with one field in the scene, 2.0 µs with a second field above it, and 3.7 µs across a join.
 
 ## Agreement between peers
 

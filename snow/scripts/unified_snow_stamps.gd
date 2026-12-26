@@ -79,11 +79,14 @@ func _spread_stamp(world_position: Vector3, diameter: float, depth: float, mode:
 	_stamp_here(world_position, diameter, depth, mode, add, displaced)
 	if SnowSurfaceManager.surfaces.size() < 2:
 		return
-	var ground := _ground_height(world_position)
 	for other in SnowSurfaceManager.surfaces:
-		if other != self and other.get_script() == get_script() and absf(other._ground_height(world_position) - ground) <= LEVEL_M \
-				and other._is_touched_by(world_position, diameter * 0.5):
+		if shares_edit_with(other, world_position, diameter):
 			other._stamp_here(world_position, diameter, depth, mode, add, displaced)
+
+## Whether [method _spread_stamp] hands an edit of this field on to [param other]. The place may lie outside this field.
+func shares_edit_with(other: SnowSurface, world_position: Vector3, diameter: float) -> bool:
+	return other != self and other.get_script() == get_script() and other._is_touched_by(world_position, diameter * 0.5) \
+			and absf(other._ground_height(world_position) - _ground_height(world_position)) <= LEVEL_M
 
 ## Stamp this field alone, on the atlas and in the collision with the same numbers.
 func _stamp_here(world_position: Vector3, diameter: float, depth: float, mode: StampMode, add: bool, displaced: float) -> void:

@@ -102,6 +102,15 @@ func get_surfaces_in_radius(world_position: Vector3, radius: float) -> Array[Sno
 			result.append(surface)
 	return result
 
+## The surfaces out of [param reached] that need a call of their own for an edit of [param diameter] metres. The others
+## get the edit from one of these, because they are level with it. Use it to edit surfaces on several floors at once.
+func get_separate_surfaces(reached: Array[SnowSurface], world_position: Vector3, diameter: float) -> Array[SnowSurface]:
+	var result: Array[SnowSurface] = []
+	for surface in reached:
+		if not result.any(func(edited: SnowSurface) -> bool: return edited.shares_edit_with(surface, world_position, diameter)):
+			result.append(surface)
+	return result
+
 ## Toggle at zero, force on above zero or off below zero and return active state.
 func debug_toggle_snow_storm(rate: float = 0.1, force: int = 0) -> bool:
 	

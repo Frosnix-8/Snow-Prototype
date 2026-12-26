@@ -98,6 +98,12 @@ func _exit_tree() -> void:
 ## Raise snow for one physics tick. [param rate] is per second, so callers repeat this or pass a large rate once.
 @abstract func add_snow(world_position: Vector3, diameter: float, rate := 0.005, visual_only := false) -> void
 
+## Whether an edit of this surface, a circle of [param diameter] metres around a place, also reaches [param _other]. Then
+## [param _other] must not get a call of its own. Unified fields share edits with level neighbours, see
+## [code]unified_snow_stamps.gd[/code]. Other snow never does.
+func shares_edit_with(_other: SnowSurface, _world_position: Vector3, _diameter: float) -> bool:
+	return false
+
 #endregion
 #region Collision state
 
