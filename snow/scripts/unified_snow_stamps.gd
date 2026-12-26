@@ -5,7 +5,9 @@ extends "unified_snow_collision.gd"
 ##
 ## Each edit is one circular stamp, drawn on the visible atlas and queued for the collision with the same numbers.
 ## [method compress_to_height] is the only one that travels: callers send it with [code].rpc()[/code]. The others are
-## run by each peer from events it already knows about, such as footsteps and explosions.
+## run by each peer from events it already knows about, such as footsteps and explosions.[br]
+## Fields that lie side by side at the same height act as one: [method _spread_stamp] gives an edit of one of them to
+## every other one that the circle touches. Callers therefore edit one field only.
 
 ## Width of a footprint in metres.
 const FOOTSTEP_DIAMETER := 0.7
@@ -20,6 +22,9 @@ const DEEP_TRAIL_MAX_DEPTH := 0.85
 const TRAIL_CLEARANCE := 0.5
 ## Matches the strength at which the original tiles refilled their collision.
 const ADD_SNOW_STRENGTH := 2.55
+## Fields whose ground differs by at most this many metres under a stamp count as level, and share it. SnowRoller joins
+## the snow of fields by the same value, LEVEL_M in SnowRoller/core/snow_joins.gd.
+const LEVEL_M := 0.02
 
 #region Edits for gameplay
 
@@ -47,11 +52,7 @@ func compress_by_depth(world_position: Vector3, depth: float, diameter: float, m
 		displaced := Physics.DISPLACED_SHARE) -> void:
 	# This can come from another peer. NaN fails the comparison and counts as nothing.
 	displaced = minf(displaced, Physics.MAX_SHARE) if displaced > 0.0 else 0.0
-	var uv := world_to_surface_uv(world_position)
-	if mode != StampMode.COLLISION:
-		stamp_visual(uv, diameter, depth, false, displaced)
-	if mode != StampMode.VISUAL:
-		queue_collision_stamp(uv, diameter, depth, false, displaced)
+	_spread_stamp(world_position, diameter, depth, mode, false, displaced)
 
 ## Blast a crater. A normalized depth is measured down from [param world_position] and also caps the compression.
 ## Each peer digs its own copy of the crater, so this never applies the limits meant for stamps sent by others.
@@ -64,10 +65,45 @@ func dig_crater(world_position: Vector3, diameter: float, depth: float, depth_is
 ## Raise the snow for one physics tick, on the atlas and in the collision.
 func add_snow(world_position: Vector3, diameter: float, rate := 0.005, visual_only := false) -> void:
 	var amount := maxf(0.0, rate * get_physics_process_delta_time() * ADD_SNOW_STRENGTH)
+	_spread_stamp(world_position, diameter, amount, StampMode.VISUAL if visual_only else StampMode.BOTH, true, 0.0)
+
+#endregion
+#region Stamps across fields
+# ============ MAIN: give one stamp to every field it touches ============
+
+## Stamp this field, and every other field that is level with it and lies under the circle. Each gets the same circle
+## and cuts off what lies outside of it, so the snow of fields that overlap a little stays equal where they do. The rim
+## of physical snow does not double, because every field piles up only what it lost itself.[br]
+## Fields are stamped through [method _stamp_here], which never spreads.
+func _spread_stamp(world_position: Vector3, diameter: float, depth: float, mode: StampMode, add: bool, displaced: float) -> void:
+	_stamp_here(world_position, diameter, depth, mode, add, displaced)
+	if SnowSurfaceManager.surfaces.size() < 2:
+		return
+	var ground := _ground_height(world_position)
+	for other in SnowSurfaceManager.surfaces:
+		if other != self and other.get_script() == get_script() and absf(other._ground_height(world_position) - ground) <= LEVEL_M \
+				and other._is_touched_by(world_position, diameter * 0.5):
+			other._stamp_here(world_position, diameter, depth, mode, add, displaced)
+
+## Stamp this field alone, on the atlas and in the collision with the same numbers.
+func _stamp_here(world_position: Vector3, diameter: float, depth: float, mode: StampMode, add: bool, displaced: float) -> void:
 	var uv := world_to_surface_uv(world_position)
-	stamp_visual(uv, diameter, amount, true)
-	if not visual_only:
-		queue_collision_stamp(uv, diameter, amount, true)
+	if mode != StampMode.COLLISION:
+		stamp_visual(uv, diameter, depth, add, displaced)
+	if mode != StampMode.VISUAL:
+		queue_collision_stamp(uv, diameter, depth, add, displaced)
+
+## World height in metres of the plane that this field lies on, straight above or below a place. Fields are compared by
+## this and not by their positions, which say nothing about a tilted field.
+func _ground_height(world_position: Vector3) -> float:
+	var up := global_basis.z.cross(global_basis.x)
+	var way := world_position - global_position
+	return global_position.y - (up.x * way.x + up.z * way.z) / up.y
+
+## True when a circle of [param radius] metres around a place reaches this field.
+func _is_touched_by(world_position: Vector3, radius: float) -> bool:
+	var from_middle := (world_to_surface_uv(world_position) - Vector2.ONE * 0.5) * metres
+	return from_middle.distance_squared_to(from_middle.clamp(-half_extents(), half_extents())) <= radius * radius
 
 #endregion
 #region Shared steps

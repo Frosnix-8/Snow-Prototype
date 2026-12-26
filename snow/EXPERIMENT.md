@@ -195,6 +195,14 @@ Repeating this workload with 16 and 64 cells per side favored **64** for the def
 
 Legacy weather publication took 0.319 ms. Smaller chunks reduce work per local edit but increase shape count. Staggering shape uploads would need a way to keep shared edges synchronized. At 4K a full pass covers four times the pixels of 2K. Local updates now use the regional path below.
 
+## Fields side by side
+
+The snow of a field drops to its base in the outermost row, so two fields that only touch leave a groove. To make one surface of them, let them overlap by 0.5 m at the same height, or by 1 m when both have rounded corners, and give both the same heights there.
+
+`_spread_stamp` in `unified_snow_stamps.gd` then keeps them equal. It gives each edit to every other field that is level with the edited one and lies under the circle. Fields count as level when their ground differs by at most 0.02 m at the place of the edit. Each field cuts the circle off at its own border, and piles up only the snow it lost itself, so the rim of physical snow is not doubled. Callers edit one field and must not spread an edit themselves.
+
+Run `scenes/snow_join_test.tscn` after a change. It needs a rendering device and compares a pair of joined fields with one large field: straight, turned and rounded, with plain and physical snow. `-- part=cost` measures the time per edit. On an M5 Pro an edit takes 1.5 µs with one field in the scene, 2.0 µs with a second field above it, and 3.7 µs across a join.
+
 ## Agreement between peers
 
 Each peer presses its own snow from the same events. Measured on 2026-12-25 with a headless host and guest on one machine, at 60 and 240 FPS both ways round, with 60 and 60 as the control:
