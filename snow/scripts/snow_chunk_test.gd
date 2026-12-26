@@ -133,6 +133,15 @@ func _ready() -> void:
 	assert(snippet.published_heights[0] == 0.0 and snippet.published_heights[-1] == 0.0)
 	assert(is_equal_approx(snippet.published_heights[16 * 25 + 16], 1.1))
 	assert(snippet.shapes[Vector2i.ZERO].map_data[-1] == snippet.shapes[Vector2i.ONE].map_data[0])
+	# Turn the 6 × 10 m field by 30°. It has to be found at both ends of its long middle line, at the right distance from
+	# its side, and no longer where one of its corners was before.
+	snippet.rotation_degrees.y = 30.0
+	for end: float in [-4.9, 4.9]:
+		assert(SnowSurfaceManager.get_surfaces_in_radius(snippet.to_global(Vector3(0, 0, end)), 0.05).has(snippet))
+	assert(not SnowSurfaceManager.get_surfaces_in_radius(snippet.global_position + Vector3(-2.9, 0, 4.9), 0.05).has(snippet))
+	var beside: Vector3 = snippet.to_global(Vector3(4, 0, 0))
+	assert(SnowSurfaceManager.get_surfaces_in_radius(beside, 1.1).has(snippet))
+	assert(not SnowSurfaceManager.get_surfaces_in_radius(beside, 0.9).has(snippet))
 	snippet.free()
 
 	# Legacy storage must remain independently writable.

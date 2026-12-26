@@ -168,7 +168,7 @@ Unified fields and LegacySnowTile both extend SnowSurface, so game code can trea
 
 compress_to_height is the only edit sent through RPC. Peers replay footsteps, trails and craters themselves. Legacy tiles do not have that RPC. The published_heights property lazily assembles a cached snapshot of **published** heights in metres for readers. Treat it as read-only. Repeatedly reading it after each upload recreates the full grid. Prefer raycasts or the relevant chunk’s published shape. Migrating an arena still requires replacing the grid and choosing surface densities.
 
-Run scenes/snow_chunk_test.tscn in a debug build with the snow autoloads enabled. It checks retained nodes, coverage and edge strides against exhaustive search, normal job completion, synchronous/threaded equality, stamps arriving during a batch, forced publication, reset and deletion during work, partial chunks, snippet borders and legacy storage.
+Run scenes/snow_chunk_test.tscn in a debug build with the snow autoloads enabled. It checks retained nodes, coverage and edge strides against exhaustive search, normal job completion, synchronous/threaded equality, stamps arriving during a batch, forced publication, reset and deletion during work, partial chunks, snippet borders, finding a turned field by distance and legacy storage.
 
 ## Measurements and limits
 

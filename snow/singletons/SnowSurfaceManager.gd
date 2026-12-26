@@ -95,9 +95,10 @@ func get_surfaces_in_radius(world_position: Vector3, radius: float) -> Array[Sno
 	var point := Vector2(world_position.x, world_position.z)
 	for surface in surfaces:
 		var center := Vector2(surface.global_position.x, surface.global_position.z)
+		# In the directions of the surface, so that a turned one is found where it lies.
+		var offset := (point - center).rotated(surface.global_rotation.y)
 		var half_size := surface.half_extents()
-		var closest := point.clamp(center - half_size, center + half_size)
-		if point.distance_squared_to(closest) <= radius * radius:
+		if offset.distance_squared_to(offset.clamp(-half_size, half_size)) <= radius * radius:
 			result.append(surface)
 	return result
 
