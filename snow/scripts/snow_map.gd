@@ -26,6 +26,9 @@ const FILE_SUFFIX := "_snow"
 @export_storage var size := Vector2i.ZERO
 ## The heights as a lossless picture. Use [method read_heights] instead of reading this.
 @export_storage var picture := PackedByteArray()
+## Any text that stands for the rest of the map, such as its walls. It becomes part of [method fingerprint], so peers also
+## notice a map that differs in something other than snow. The snow itself never uses it.
+@export_storage var version := ""
 
 ## Grid that a field of [param metres] needs with [param density] heights per metre.
 static func grid_for(metres: Vector2, density := DEFAULT_DENSITY) -> Vector2i:
