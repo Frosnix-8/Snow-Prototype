@@ -1,8 +1,8 @@
 extends Node3D
 ## Checks physical snow: rims, collapsing walls, loss of volume, borders and the match between atlas and collision.
 ##
-## Needs a rendering device. Add [code]-- part=checks[/code], [code]sources[/code], [code]cost[/code] or
-## [code]pictures[/code] to run one part. Checks and sources can run side by side, but then their times mean nothing.
+## Needs a rendering device. Add [code]-- part=checks[/code], [code]paths[/code], [code]sources[/code],
+## [code]cost[/code] or [code]pictures[/code] to run one part. Checks and sources can run side by side, but then their times mean nothing.
 ## [code]out=/some/folder[/code] is where the pictures go. Without it there are none.
 
 const FIELD := preload("../scenes/unified_snow.tscn")
@@ -28,7 +28,7 @@ func _ready() -> void:
 	field.set_physics_process(false)
 	await get_tree().process_frame
 	var part := _argument("part")
-	var parts: Dictionary[String, Callable] = {"checks": _checks, "sources": _sources, "cost": _measure, "pictures": _pictures}
+	var parts: Dictionary[String, Callable] = {"checks": _checks, "paths": _paths, "sources": _sources, "cost": _measure, "pictures": _pictures}
 	for title in parts:
 		if part.is_empty() or part == title:
 			await parts[title].call()
@@ -58,6 +58,12 @@ func _checks() -> void:
 	var kept := _kept(Vector2(3, 3), 5.0)
 	_check(kept.x > 0.2 and kept.x < 0.5, "Collision keeps %.2f of the displaced snow" % kept.x)
 	_check(kept.y > 0.2 and kept.y < 0.5, "Atlas keeps %.2f of the displaced snow" % kept.y)
+
+	# A crater that comes after a pile has grown leaves as much of it as would have fallen on its floor.
+	for raised: float in [0.3, -0.1]:
+		await _run(func() -> void: field.dig_crater(Vector3(3, 0.3, 3), 5.0, 0.1, true, raised))
+		_compare("crater raised by %.1f m" % raised)
+		_check(absf(_ground(Vector2(3, 3)) - 0.1 - raised) < 0.03, "The floor lies %.2f m high" % _ground(Vector2(3, 3)))
 
 	# A footprint is about as large as one collision cell. Only the atlas shows its rim well.
 	await _run(func() -> void: field.compress_by_depth(Vector3(-5, 0, 2), 0.8, 0.7))
@@ -158,6 +164,82 @@ func _checks() -> void:
 		await _run(_fight)
 		_compare("fight" if physical else "plain fight")
 	print("PHYSICAL slowest batch ms ", slowest)
+
+## Pieces of a tunnel that arrive in other groups must leave the same snow behind. The game digs with
+## [method SnowSurface.dig_path]. The line for separate stamps shows how much it matters.
+func _paths() -> void:
+	field.physical = true
+	gpu.physical = true
+	field.use_thread = false
+	for as_path: bool in [false, true]:
+		var even := await _dig_tunnel(1, as_path)
+		var even_atlas := atlas
+		_compare("tunnel, as a path: %s" % as_path)
+		for ticks: int in [2, 5, 13, 25]:
+			var grouped := await _dig_tunnel(ticks, as_path)
+			var apart := _difference(even, grouped)
+			var drawn := _drawn_difference(even_atlas, atlas)
+			print("PHYSICAL tunnel as a path %s, groups of %d ticks: collision %.4f m mean, %.3f m worst, atlas %.4f m mean, %.3f m worst"
+					% [as_path, ticks, apart.x, apart.y, drawn.x, drawn.y])
+			_check(not as_path or apart.y < 0.001, "The collision of a path does not depend on the groups")
+			# The steps in which the atlas settles differ a little with the moment at which they start.
+			_check(not as_path or drawn.x < 0.01 and drawn.y < 0.1, "The atlas of a path hardly depends on the groups")
+
+## Dig a tunnel of 14 m at 30 m/s. Its pieces arrive together every [param ticks] physics ticks. Returns the collision.
+func _dig_tunnel(ticks: int, as_path: bool) -> PackedFloat32Array:
+	SnowSurfaceManager.reset_all_snow(START)
+	gpu.publish_initial_atlas()
+	var due: Array[Vector3] = []
+	var frame := 0
+	while frame < 30 or not due.is_empty() or not field.loose_cells.is_empty() or not field.waiting_cells.is_empty() \
+			or not gpu.settling.is_empty() or not gpu.waiting_tiles.is_empty():
+		if frame < 28:
+			due.append(Vector3(frame * 0.5 - 7.0, 0.8, frame * 0.1))
+		if frame % ticks == ticks - 1:
+			for place in due:
+				if as_path:
+					field.dig_path(place, -1.2, 4.0)
+				else:
+					field.compress_to_height(place, -1.2, 4.0)
+			due.clear()
+		field._physics_process(1.0 / 60.0)
+		gpu._process(1.0 / 60.0)
+		if frame % 10 == 0:
+			await get_tree().process_frame
+		frame += 1
+		if frame > 1200:
+			_check(false, "The tunnel comes to rest")
+			break
+	field.publish_collision_now()
+	while not gpu.tile_life.is_empty() or gpu.settle_frames_left > 0:
+		gpu._process(1.0 / 60.0)
+		await get_tree().process_frame
+	atlas = gpu.rd.texture_get_data(gpu.displayed_atlas_texture, 0)
+	print("PHYSICAL tunnel at rest after %d ticks" % frame)
+	return field.published_heights
+
+## Mean difference in metres of the heights that differ or were dug, and the largest one.
+func _difference(a: PackedFloat32Array, b: PackedFloat32Array) -> Vector2:
+	var sum := 0.0
+	var worst := 0.0
+	var count := 0
+	for i in a.size():
+		if absf(a[i] - 1.0) > 0.01 or absf(b[i] - 1.0) > 0.01:
+			sum += absf(a[i] - b[i])
+			worst = maxf(worst, absf(a[i] - b[i]))
+			count += 1
+	return Vector2(sum / maxi(count, 1), worst)
+
+## The same for two atlas pictures, on a grid of 10 cm around the tunnel.
+func _drawn_difference(a: PackedByteArray, b: PackedByteArray) -> Vector2:
+	var heights: Array[PackedFloat32Array] = [PackedFloat32Array(), PackedFloat32Array()]
+	var pictures := [a, b]
+	for n in 2:
+		atlas = pictures[n]
+		for y in range(-50, 71):
+			for x in range(-110, 111):
+				heights[n].append(_drawn(Vector2(x, y) * 0.1))
+	return _difference(heights[0], heights[1])
 
 ## Some of everything a match does.
 func _fight() -> void:
@@ -347,7 +429,7 @@ func _sources() -> void:
 		["Stormball twice", 21, func(f: int) -> void:
 			if f % 20 == 0: field.add_snow(here, 7.0, 13.0)],
 		["Diggerball", 10, func(f: int) -> void:
-			for i in 2: field.compress_to_height(Vector3(f + i * 0.5 - 5.0, 0.8, 0), -1.2, 4.0)],
+			for i in 2: field.dig_path(Vector3(f + i * 0.5 - 5.0, 0.8, 0), -1.2, 4.0)],
 	]
 	for source in sources:
 		var deep: bool = source[0] in ["walk trail", "Blizzardball crater"]
@@ -362,7 +444,8 @@ func _sources() -> void:
 			if frame < source[1]:
 				source[2].call(frame)
 			var start := Time.get_ticks_usec()
-			if not field.queued_edits.is_empty() or not field.loose_cells.is_empty():
+			field.path_pause += 1.0 / 60.0
+			if not field.queued_edits.is_empty() or not field.loose_cells.is_empty() or not field.waiting_cells.is_empty():
 				field.use_thread = false
 				field._start_chunk_workers()
 				batches.append((Time.get_ticks_usec() - start) / 1000.0)

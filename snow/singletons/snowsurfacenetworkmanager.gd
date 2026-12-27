@@ -58,7 +58,7 @@ func _receive_events(events: Array[Array]) -> void:
 		match event[Field.EVENT]:
 			SnowEvent.TRAIL: tile.stamp_trail(where, depth, false, diameter > 0.0, true)
 			SnowEvent.STEP: tile.stamp_footstep(where, depth, false, true)
-			SnowEvent.CRATER: tile.dig_crater(where, diameter, depth, false, true)
+			SnowEvent.CRATER: tile.dig_crater(where, diameter, depth, false, 0.0, true)
 			SnowEvent.COMPRESSION: tile.compress_by_depth(where, depth, diameter, SnowSurface.StampMode.BOTH, 0.0, false, true)
 			SnowEvent.ADD: tile.add_snow(where, diameter, depth, false, true)
 	if missed > 0:

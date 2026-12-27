@@ -29,6 +29,8 @@ class Chunk:
 	var pinned := PackedInt32Array()
 	## Ordered stamps for this dispatch. A zero reach denotes uniform weather.
 	var events: Array[Vector4] = []
+	## For each event, how far the floor of the stamp is raised, as a share of [member ceiling].
+	var lifts := PackedFloat32Array()
 	## True when weather may change the chunk or an upload is required, respectively.
 	var refillable := false
 	var changed := false
@@ -54,6 +56,7 @@ class Chunk:
 						pinned.append(z * size.x + x)
 		refillable = compression > 0.0
 		events.clear()
+		lifts.clear()
 		if not limits.is_empty():
 			terrain.resize(limits.size())
 			terrain.fill(baseline)
@@ -120,7 +123,8 @@ class Chunk:
 
 	## XY is the global sample center, Z the reach, W the signed normalized depth.
 	## Negative depth refills. Both copies of an edge use identical global coordinates.
-	func stamp(event: Vector4) -> void:
+	## [param lift] raises the floor of a stamp that presses, as a share of the ceiling.
+	func stamp(event: Vector4, lift: float) -> void:
 		var refill := event.w < 0.0
 		if refill and not refillable:
 			return
@@ -140,7 +144,7 @@ class Chunk:
 				var stored: float = edits.get(i, baseline if terrain.is_empty() else terrain[i])
 				var top := ceiling if limits.is_empty() else limits[i]
 				var old := minf(top, stored + snowfall)
-				var height := minf(top, old + amount) if refill else minf(old, maxf(0.0, ceiling - amount))
+				var height := minf(top, old + amount) if refill else minf(old, maxf(0.0, maxf(0.0, ceiling - amount) + lift * ceiling))
 				if height != old:
 					edits[i] = height - snowfall
 					changed = true
@@ -153,12 +157,14 @@ var work: Array[Chunk] = []
 func run(index: int) -> void:
 	var chunk := work[index]
 	# A fresh snapshot may already carry leading snowfall from dispatch.
-	for event in chunk.events:
+	for i in chunk.events.size():
+		var event := chunk.events[i]
 		if event.z == 0.0:
 			chunk.snow(event.w)
 		else:
-			chunk.stamp(event)
+			chunk.stamp(event, chunk.lifts[i])
 	chunk.events.clear()
+	chunk.lifts.clear()
 
 
 ## A group of neighbouring chunks that one worker edits as a single grid, so that snow can cross their borders.
@@ -182,14 +188,19 @@ class Cluster:
 
 	## Snapshots owned by this worker, by chunk coordinates.
 	var chunks: Dictionary[Vector2i, Chunk] = {}
-	## Ordered events in the format of [member Chunk.events], with the displaced share of each.
+	## Ordered events in the format of [member Chunk.events], with the displaced share and the lift of each, and 1 for those
+	## whose snow must not slide yet.
 	var events: Array[Vector4] = []
 	var shares := PackedFloat32Array()
+	var lifts := PackedFloat32Array()
+	var waits := PackedByteArray()
 	## Cells that may slide in this batch.
 	var loose: Dictionary[Vector2i, bool] = {}
 	## Cells left for the next batch, grouped by the chunks they need. Each key is an inclusive first and last chunk.
 	## Sorting them here keeps the main thread from walking through every cell.
 	var leftover: Dictionary[Rect2i, Dictionary] = {}
+	## Cells beside a path that is still being dug, grouped like [member leftover]. They slide in a later batch.
+	var waiting: Dictionary[Rect2i, Dictionary] = {}
 	## Samples that may be edited, across the whole field.
 	var bounds: Rect2i
 	var chunk_cells: int
@@ -214,15 +225,21 @@ class Cluster:
 	## Apply the events in order, let the snow settle, then hand the result back to the chunks.
 	func run() -> void:
 		_open()
+		var ready := loose
+		var path: Dictionary[Vector2i, bool] = {}
 		for i in events.size():
 			var event := events[i]
+			loose = path if waits[i] else ready
 			if event.z == 0.0:
 				fallen += event.w
 			elif event.w < 0.0:
 				_add(event)
 			else:
-				_press(event, shares[i])
+				_press(event, shares[i], lifts[i] * ceiling)
+		loose = ready
 		_settle()
+		for cell in path:
+			_keep_cell(cell, waiting)
 		_close()
 
 	## Current height of a window index. NAN stays NAN, and fails every comparison.
@@ -355,8 +372,9 @@ class Cluster:
 				loose[cell] = true
 				loose[cell + step] = true
 
-	## Lower the snow, then pile a share of it up outside, sector by sector.
-	func _press(event: Vector4, share: float) -> void:
+	## Lower the snow, then pile a share of it up outside, sector by sector. [param lift] raises the floor of the stamp,
+	## in cells.
+	func _press(event: Vector4, share: float, lift: float) -> void:
 		var center := Vector2(event.x, event.y)
 		var reach := event.z
 		var strength := event.w * ceiling
@@ -380,7 +398,7 @@ class Cluster:
 				if distance >= reach or is_nan(heights[i]):
 					continue
 				var old := minf(heights[i] + fallen, limits[i])
-				var floor_height := maxf(0.0, ceiling - strength * smoothstep(0.0, 1.0, 1.0 - distance / reach))
+				var floor_height := maxf(0.0, maxf(0.0, ceiling - strength * smoothstep(0.0, 1.0, 1.0 - distance / reach)) + lift)
 				if old < floor_height - 0.001:
 					continue
 				contact[i] = 1
@@ -540,13 +558,17 @@ class Cluster:
 		for i in later:
 			var cell := _cell(i)
 			if bounds.has_point(cell):
-				# A sample on a chunk edge belongs to both chunks.
-				var first := (cell - Vector2i.ONE * (PAD + 1)).max(Vector2i.ZERO) / chunk_cells
-				var last := ((cell + Vector2i.ONE * PAD) / chunk_cells).min(grid - Vector2i.ONE)
-				var span := Rect2i(first, last - first)
-				if not leftover.has(span):
-					leftover[span] = {}
-				leftover[span][cell] = true
+				_keep_cell(cell, leftover)
+
+	## Keep a cell for a later batch, under the chunks that it needs.
+	func _keep_cell(cell: Vector2i, into: Dictionary[Rect2i, Dictionary]) -> void:
+		# A sample on a chunk edge belongs to both chunks.
+		var first := (cell - Vector2i.ONE * (PAD + 1)).max(Vector2i.ZERO) / chunk_cells
+		var last := ((cell + Vector2i.ONE * PAD) / chunk_cells).min(grid - Vector2i.ONE)
+		var span := Rect2i(first, last - first)
+		if not into.has(span):
+			into[span] = {}
+		into[span][cell] = true
 
 ## Independent groups of chunks for [method run_cluster]. Their chunks are also listed in [member work].
 var clusters: Array[Cluster] = []

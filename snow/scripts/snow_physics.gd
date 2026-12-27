@@ -45,6 +45,9 @@ const FLOW := 0.125
 const SLIDE_KEEP := 0.85
 ## Longest time in seconds that the atlas settles after the last edit nearby. It stops earlier where nothing moves.
 const SETTLE_SECONDS := 3.0
+## Seconds without a new stamp of a path after which its walls start to slide. The stamps of a path reach each peer spread
+## over other ticks. Walls that slid between two of them would end up different on every screen.
+const PATH_PAUSE_S := 0.5
 
 ## True when the project uses physical snow. Read once by each user at startup.
 static func is_enabled() -> bool:

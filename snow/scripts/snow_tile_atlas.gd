@@ -613,7 +613,8 @@ func stamp_trail(world_position: Vector3, contact_height := NO_CONTACT_HEIGHT, v
 		queue_collision_stamp(local_uv, 1.7, depth, world_position)
 
 ## Blast a crater across every tile it reaches. Neighbours press slightly deeper because they lose some height.
-func dig_crater(world_position: Vector3, diameter: float, depth: float, depth_is_height := false, skip_relay := false) -> void:
+## These tiles do not support [param _raised].
+func dig_crater(world_position: Vector3, diameter: float, depth: float, depth_is_height := false, _raised := 0.0, skip_relay := false) -> void:
 	if not skip_relay:
 		Snowsurfacenetworkmanager.queue_event(self, Relay.SnowEvent.CRATER, world_position, depth, diameter)
 	for surface in SnowSurfaceManager.get_surfaces_in_radius(world_position, diameter):

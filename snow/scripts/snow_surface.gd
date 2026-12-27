@@ -90,14 +90,27 @@ func _exit_tree() -> void:
 ## [param displaced] is the share of the removed snow that piles up around the stamp. Pass 0 when the snow is taken away.
 @abstract func compress_to_height(world_position: Vector3, height: float, diameter: float, mode := StampMode.BOTH, displaced := Physics.DISPLACED_SHARE) -> void
 
+## Press one piece of a path that is dug in many overlapping stamps, like the tunnel of a Diggerball. The same as
+## [method compress_to_height], but physical snow beside the path starts to slide only once the digging has paused.
+func dig_path(world_position: Vector3, height: float, diameter: float) -> void:
+	compress_to_height(world_position, height, diameter)
+
 ## Press snow down to a normalized depth, whatever the height of [param world_position].
 @abstract func compress_by_depth(world_position: Vector3, depth: float, diameter: float, mode := StampMode.BOTH, displaced := Physics.DISPLACED_SHARE) -> void
 
 ## Blast a crater. [param depth] is normalized, or the world-space Y of the crater floor with [param depth_is_height].
-@abstract func dig_crater(world_position: Vector3, diameter: float, depth: float, depth_is_height := false) -> void
+## [param raised] is for a crater that comes late: metres of snow from [method add_snow] that should lie on its floor, but
+## came down before it here. The crater leaves that much. A negative value digs deeper, for a crater that comes early.
+@abstract func dig_crater(world_position: Vector3, diameter: float, depth: float, depth_is_height := false, raised := 0.0) -> void
 
 ## Raise snow for one physics tick. [param rate] is per second, so callers repeat this or pass a large rate once.
 @abstract func add_snow(world_position: Vector3, diameter: float, rate := 0.005, visual_only := false) -> void
+
+## Metres that [method add_snow] raises the snow in [param seconds], [param distance] metres from the middle of a circle of
+## [param diameter] metres. Snow that reaches its full height gains less. Zero on a surface that does not support the
+## [code]raised[/code] of [method dig_crater].
+func added_height(_rate: float, _seconds: float, _distance: float, _diameter: float) -> float:
+	return 0.0
 
 ## Whether an edit of this surface, a circle of [param diameter] metres around a place, also reaches [param _other]. Then
 ## [param _other] must not get a call of its own. Unified fields share edits with level neighbours, see

@@ -125,7 +125,7 @@ func _dig(point: Vector3, fields: Array) -> void:
 	var reached := SnowSurfaceManager.get_surfaces_in_radius(point, PATH_WIDTH * 0.5)
 	reached.assign(reached.filter(func(field: SnowSurface) -> bool: return field in fields))
 	for field in SnowSurfaceManager.get_separate_surfaces(reached, point, PATH_WIDTH):
-		field.compress_to_height(point, point.y - PATH_WIDTH * 0.5, PATH_WIDTH)
+		field.dig_path(point, point.y - PATH_WIDTH * 0.5, PATH_WIDTH)
 
 func _make_fields(join: String) -> void:
 	var form: Array = JOINS[join]
@@ -321,7 +321,7 @@ func _dig_each(point: Vector3, _fields: Array) -> void:
 	for field in SnowSurfaceManager.get_surfaces_in_radius(point, PATH_WIDTH * 0.5):
 		var low := point.y - PATH_WIDTH * 0.5 - field.position.y
 		field._stamp_here(point, PATH_WIDTH, clampf(1.0 - low / SnowSurface.SNOW_MAX_HEIGHT, 0.0, 1.0), SnowSurface.StampMode.BOTH, false,
-				field.Physics.DISPLACED_SHARE)
+				field.Physics.DISPLACED_SHARE, 0.0, true)
 
 #endregion
 #region Cost
@@ -350,7 +350,7 @@ func _measure_cost() -> void:
 func _time_stamps(count: int, stamp: Callable) -> float:
 	var start := Time.get_ticks_usec()
 	for i in count:
-		stamp.call(Vector3(3.9, 0, 0), 0.7, 0.4, SnowSurface.StampMode.BOTH, false, 0.0)
+		stamp.call(Vector3(3.9, 0, 0), 0.7, 0.4, SnowSurface.StampMode.BOTH, false, 0.0, 0.0)
 	var time := float(Time.get_ticks_usec() - start) / count
 	for field in SnowSurfaceManager.surfaces:
 		field.queued_edits.clear()

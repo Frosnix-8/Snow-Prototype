@@ -209,7 +209,8 @@ Run `scenes/snow_join_test.tscn` after a change. It needs a rendering device and
 
 Each peer presses its own snow from the same events. Measured on 2026-12-25 with a headless host and guest on one machine, at 60 and 240 FPS both ways round, with 60 and 60 as the control:
 
-- Marks sent with exact numbers (scoops, kicks, Diggerball paths) leave identical plain snow. Physical snow differs by 0 to 2.1 cm at the 95th percentile, and by up to 27 cm in a few isolated 25 cm cells.
+- Marks sent with exact numbers (scoops, kicks) leave identical plain snow. Physical snow differs by 0 to 2.1 cm at the 95th percentile, and by up to 27 cm in a few isolated 25 cm cells.
+- Diggerball paths leave identical collision in physical snow since 2026-12-27, and an atlas that differs by at most 4 cm in single pixels. Their pieces reach each peer in other ticks, so `dig_path` lets the walls slide only `PATH_PAUSE_S` after the last piece, all in one batch. Run `snow_physics_test.tscn` with `-- part=paths` after a change.
 - Trails and footprints follow each peer's own smoothed position of the player, so their edges shift by up to about one cell. In pressed cells the mean difference is about 5.5 cm for plain and 3 to 4.5 cm for physical snow, with single edge cells up to 99 and 54 cm.
 - Differences stay the same for 20 seconds after the last mark. They neither settle nor grow without new marks. Frame rate does not cause them.
 - The visible atlas differs by about 2 cm at the 99th percentile between 60 and 240 FPS with physical snow, no more than between 60 and 61 FPS. Plain snow ends up identical.
