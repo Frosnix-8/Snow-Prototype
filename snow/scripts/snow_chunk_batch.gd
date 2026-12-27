@@ -17,8 +17,13 @@ class Chunk:
 	## Heights are stored relative to snowfall at the time of the last edit.
 	## Optional immutable starting heights are shared by worker snapshots.
 	var ceiling: float
+	## Lowest starting height, which decides whether snowfall still has room. Where a maximum depth lies below the
+	## ceiling, only the room left under it counts.
 	var baseline: float
 	var terrain := PackedFloat32Array()
+	## Greatest height of each sample, for chunks with a painted maximum depth. Empty when only the ceiling counts.
+	## Shared read-only by the snapshots.
+	var limits := PackedFloat32Array()
 	var snowfall := 0.0
 	var edits: Dictionary[int, float] = {}
 	var pinned := PackedInt32Array()
@@ -49,12 +54,26 @@ class Chunk:
 						pinned.append(z * size.x + x)
 		refillable = compression > 0.0
 		events.clear()
+		if not limits.is_empty():
+			terrain.resize(limits.size())
+			terrain.fill(baseline)
+			keep_below_limits()
+
+	## Lower the starting terrain to the maximum depths and find out how much room is left for snowfall.
+	func keep_below_limits() -> void:
+		var room := 0.0
+		for i in limits.size():
+			terrain[i] = minf(terrain[i], limits[i])
+			room = maxf(room, limits[i] - terrain[i])
+		baseline = ceiling - room
+		refillable = room > 0.0
 
 	## The worker only needs editable state. Border indices are immutable.
 	func snapshot() -> Chunk:
 		var copy := Chunk.new(origin, size, interior, ceiling)
 		copy.baseline = baseline
 		copy.terrain = terrain
+		copy.limits = limits
 		copy.snowfall = snowfall
 		copy.refillable = refillable
 		copy.edits = edits.duplicate()
@@ -78,7 +97,11 @@ class Chunk:
 			heights = terrain.duplicate()
 		else:
 			heights.resize(size.x * size.y)
-		if terrain.is_empty() or background == ceiling:
+		if not limits.is_empty():
+			if snowfall != 0.0:
+				for i in terrain.size():
+					heights[i] = minf(limits[i], terrain[i] + snowfall)
+		elif terrain.is_empty() or background == ceiling:
 			heights.fill(background)
 		elif snowfall != 0.0:
 			for i in terrain.size():
@@ -86,7 +109,8 @@ class Chunk:
 		for index in pinned:
 			heights[index] = 0.0
 		for index in edits.keys():
-			var height := minf(ceiling, edits[index] + snowfall)
+			var top := ceiling if limits.is_empty() else limits[index]
+			var height := minf(top, edits[index] + snowfall)
 			if height == heights[index]:
 				edits.erase(index)
 			else:
@@ -114,8 +138,9 @@ class Chunk:
 				var i := row + x
 				var amount := strength * smoothstep(0.0, 1.0, 1.0 - distance / reach)
 				var stored: float = edits.get(i, baseline if terrain.is_empty() else terrain[i])
-				var old := minf(ceiling, stored + snowfall)
-				var height := minf(ceiling, old + amount) if refill else minf(old, maxf(0.0, ceiling - amount))
+				var top := ceiling if limits.is_empty() else limits[i]
+				var old := minf(top, stored + snowfall)
+				var height := minf(top, old + amount) if refill else minf(old, maxf(0.0, ceiling - amount))
 				if height != old:
 					edits[i] = height - snowfall
 					changed = true
@@ -175,9 +200,11 @@ class Cluster:
 
 	## Part of the field held in [member heights]. Cells of other chunks and pinned borders are NAN.
 	var window: Rect2i
-	## Height before any of this batch's snowfall. The real height is this plus [member fallen], up to the ceiling.
+	## Height before any of this batch's snowfall. The real height is this plus [member fallen], up to [member limits].
 	var heights := PackedFloat32Array()
 	var fallen := 0.0
+	## Greatest height of each cell of the window: the ceiling, or less where a map painted a maximum depth.
+	var limits := PackedFloat32Array()
 	## Which cells changed, as one byte per cell of the window, and the rectangle around them.
 	var touched := PackedByteArray()
 	var touched_area: Rect2i
@@ -201,7 +228,7 @@ class Cluster:
 	## Current height of a window index. NAN stays NAN, and fails every comparison.
 	func _height(i: int) -> float:
 		var height := heights[i] + fallen
-		return ceiling if height > ceiling else height
+		return limits[i] if height > limits[i] else height
 
 	func _set_height(i: int, height: float) -> void:
 		heights[i] = height - fallen
@@ -216,6 +243,8 @@ class Cluster:
 		window = window.grow(PAD)
 		heights.resize(window.size.x * window.size.y)
 		heights.fill(NAN)
+		limits.resize(heights.size())
+		limits.fill(ceiling)
 		touched.resize(heights.size())
 		for chunk: Chunk in chunks.values():
 			var samples := chunk.collision_heights()
@@ -225,6 +254,8 @@ class Cluster:
 				var to := (z - window.position.y) * window.size.x - window.position.x
 				for x in range(part.position.x, part.end.x):
 					heights[to + x] = samples[from + x]
+			if not chunk.limits.is_empty():
+				_open_limits(chunk)
 		# A sample shared with a chunk outside this cluster must not change, or the seam would open.
 		for key in chunks:
 			var chunk := chunks[key]
@@ -239,6 +270,13 @@ class Cluster:
 				for z in range(shared.position.y, shared.end.y):
 					for x in range(shared.position.x, shared.end.x):
 						heights[_index(Vector2i(x, z))] = NAN
+
+	## Copy the maximum depths of [param chunk] into the grid.
+	func _open_limits(chunk: Chunk) -> void:
+		for z in chunk.size.y:
+			var to := _index(chunk.origin + Vector2i(0, z))
+			for x in chunk.size.x:
+				limits[to + x] = chunk.limits[z * chunk.size.x + x]
 
 	func _index(cell: Vector2i) -> int:
 		return (cell.y - window.position.y) * window.size.x + cell.x - window.position.x
@@ -259,10 +297,11 @@ class Cluster:
 				var to := (z - chunk.origin.y) * chunk.size.x - chunk.origin.x
 				for x in range(part.position.x, part.end.x):
 					if touched[from + x]:
-						chunk.edits[to + x] = minf(heights[from + x] + fallen, ceiling) - chunk.snowfall
+						chunk.edits[to + x] = minf(heights[from + x] + fallen, limits[from + x]) - chunk.snowfall
 						chunk.changed = true
 						chunk.refillable = true
 		heights.clear()
+		limits.clear()
 		touched.clear()
 
 	## Remember that cells of [param area] may have changed.
@@ -286,8 +325,8 @@ class Cluster:
 				var distance := center.distance_to(cell)
 				var i := _index(cell)
 				var old := _height(i)
-				if distance < event.z and old < ceiling:
-					_set_height(i, minf(ceiling, old - event.w * ceiling * smoothstep(0.0, 1.0, 1.0 - distance / event.z)))
+				if distance < event.z and old < limits[i]:
+					_set_height(i, minf(limits[i], old - event.w * ceiling * smoothstep(0.0, 1.0, 1.0 - distance / event.z)))
 		_loosen(area)
 
 	## Queue the cells of an area that might slide. Everything flatter than the weakest wall can hold is left out, so the
@@ -340,7 +379,7 @@ class Cluster:
 				var distance := sqrt(dx * dx + dz * dz)
 				if distance >= reach or is_nan(heights[i]):
 					continue
-				var old := minf(heights[i] + fallen, ceiling)
+				var old := minf(heights[i] + fallen, limits[i])
 				var floor_height := maxf(0.0, ceiling - strength * smoothstep(0.0, 1.0, 1.0 - distance / reach))
 				if old < floor_height - 0.001:
 					continue
@@ -399,7 +438,7 @@ class Cluster:
 		var scale := share * minf(total / sum, 1.5)
 		for n in piles.size():
 			var i := piles[n]
-			_set_height(i, minf(ceiling, _height(i) + weights[n] * scale))
+			_set_height(i, minf(limits[i], _height(i) + weights[n] * scale))
 		_loosen(area)
 
 	## Slope that the snow at a window index can hold. See the narrow wall rules in snow_physics.gd.
@@ -416,9 +455,10 @@ class Cluster:
 			var top := height
 			for k in range(-points, points + 1):
 				# NAN never compares greater, so walls and other clusters count as level ground.
-				var other := heights[i + jump * k] + fallen
-				if other > ceiling:
-					other = ceiling
+				var j := i + jump * k
+				var other := heights[j] + fallen
+				if other > limits[j]:
+					other = limits[j]
 				line[k + points] = other
 				if other > top:
 					top = other
@@ -474,7 +514,7 @@ class Cluster:
 							later[i] = true
 						continue
 					var length := 1.0 if n < 4 else sqrt(2.0)
-					# Snow over the ceiling is not there. It can only make this neighbour higher than the cell.
+					# Snow over the limit is not there. It can only make this neighbour higher than the cell.
 					if height - other <= Physics.NARROW_SLOPE * length:
 						continue
 					if limit < 0.0:
@@ -488,7 +528,7 @@ class Cluster:
 				var moved := _cell(i)
 				lowest = lowest.min(moved)
 				highest = highest.max(moved)
-				_set_height(i, clampf(_height(i) + moves[i], 0.0, ceiling))
+				_set_height(i, clampf(_height(i) + moves[i], 0.0, limits[i]))
 				front[i] = true
 				for jump in jumps:
 					front[i + jump] = true

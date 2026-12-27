@@ -1,0 +1,14 @@
+[remap]
+
+importer="glsl"
+type="RDShaderFile"
+uid="uid://c4r3psru0j1sx"
+path="res://.godot/imported/snow-limit.glsl-0d0c233d2f0dc78f72318da6594bf2ed.res"
+
+[deps]
+
+source_file="res://addons/dynamic-interactible-snow/snow/compute/snow-limit.glsl"
+dest_files=["res://.godot/imported/snow-limit.glsl-0d0c233d2f0dc78f72318da6594bf2ed.res"]
+
+[params]
+

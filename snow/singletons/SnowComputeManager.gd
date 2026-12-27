@@ -172,6 +172,33 @@ var settle_clock := 0.0
 ## Settling steps since the start. It also picks the distance and the directions of a step.
 var settle_step := 0
 
+## Snowfall is held below the maximum depths in this many turns, one per frame.
+const LIMIT_TURNS := 8
+## While snow falls, limited snow is lowered by at least this much more than needed, so that it does not have to be
+## lowered again every turn. One unit is a full column of 2 m, so this is one millimetre.
+const LIMIT_LEAD := 0.0005
+## Maximum depths by the pixel rectangle of their field: [code]{grid: Vector2i, lowest: PackedFloat32Array}[/code]. The
+## values are the least compression of each spot, and 0 stands for no limit. Empty when no map uses them, and nothing
+## below then runs.
+var limited_fields: Dictionary[Rect2i, Dictionary] = {}
+## Tiles that hold a limited spot, each with the positions of its fields in the shader's list.
+var limited_tiles: Dictionary[int, PackedInt32Array] = {}
+## The limited tiles split into [constant LIMIT_TURNS] turns, and the snowfall offset up to which each turn is held.
+var limit_turns: Array[PackedInt32Array] = []
+var limits_hold_until := PackedFloat32Array()
+## Next turn to look at.
+var limit_turn := 0
+## True when every limited tile has to be lowered before the next frame, after a reset or a change of the limits.
+var limits_due := false
+## Compiled snow-limit.glsl, its pipeline and its bindings. Built with the first limit.
+var limit_shader := RID()
+var limit_pipeline := RID()
+var limit_set := RID()
+## Tiles to lower, limited fields, and least compression of each spot, in the layout of snow-limit.glsl.
+var limit_jobs_buffer := RID()
+var limit_fields_buffer := RID()
+var limit_values_buffer := RID()
+
 ## Reference path for profiling and comparing the previous global settling behavior.
 var regional_updates := true
 
@@ -345,6 +372,7 @@ func _create_atlas(initial_value: float = 0.0) -> void:
 	settling_fields.clear()
 	_set_snowfall(0.0)
 	_invalidate_all()
+	limits_due = true
 
 ## Sets up the R16F mipmapped texture the material samples. Created once.
 func _create_displayed_atlas() -> void:
@@ -527,6 +555,7 @@ func generate_noise_map(seed_value: int, frequency: float = 0.01) -> void:
 
 ## Replace the previous map immediately. Subsequent stamps still ease in.
 func publish_initial_atlas() -> void:
+	_hold_due_limits()
 	tile_life.clear()
 	settle_frames_left = 1
 	_plan_tiles()
@@ -545,6 +574,7 @@ func _process(delta: float) -> void:
 	var stamps := pending_stamps
 	pending_stamps = []
 	_stamps_mutex.unlock()
+	_hold_due_limits()
 	if not regional_updates and not stamps.is_empty():
 		_invalidate_all()
 	if not stamps.is_empty():
@@ -557,8 +587,10 @@ func _process(delta: float) -> void:
 			rebase = accumulated
 			_set_snowfall(0.0)
 			settle_frames_left = maxi(settle_frames_left, 1)
+			limits_hold_until.fill(0.0)
 		else:
 			_set_snowfall(accumulated)
+			_hold_limits_in_storm(ambient_accumulation_rate * delta)
 	if settle_frames_left <= 0 and tile_life.is_empty():
 		active_tiles = 0
 		return
@@ -679,6 +711,7 @@ func _settle_snow(delta: float) -> void:
 			if mode != 1:
 				rd.compute_list_add_barrier(list)
 		rd.compute_list_end()
+		_hold_limits(keys)
 		if settle_step % REST_CHECK == 0:
 			rd.buffer_get_data_async(motion_buffer, _drop_resting_tiles.bind(settle_step))
 
@@ -763,6 +796,157 @@ func _apply_pending_stamps(stamps: Array[Dictionary]) -> void:
 			rd.compute_list_set_push_constant(list, params.to_byte_array(), 32)
 			rd.compute_list_dispatch(list, 8, 8, bins.size())
 		rd.compute_list_end()
+		_hold_limits(PackedInt32Array(bins.keys()))
+
+#region Maximum depth
+
+# ============ MAIN: keep snow below the maximum depths ============
+# Everything that raises snow ends with one of the three functions below, which lower the touched tiles back to their
+# limits: resets with _hold_due_limits, stamps and settling with _hold_limits, and snowfall with _hold_limits_in_storm.
+# The collision applies the same limits on its own, see Chunk.limits in snow_chunk_batch.gd.
+
+## Lower every limited tile after a reset or a change of the limits.
+func _hold_due_limits() -> void:
+	if not limits_due:
+		return
+	limits_due = false
+	_hold_limits(PackedInt32Array(limited_tiles.keys()))
+	limits_hold_until.fill(0.0)
+
+## Lower the limited spots among the tiles [param keys]. Bits above the tile coordinates are ignored. Tiles without a
+## limited spot cost nothing.
+func _hold_limits(keys: PackedInt32Array) -> void:
+	if limited_tiles.is_empty():
+		return
+	# Settling lists a tile once for each field that moves in it.
+	var tiles: Dictionary[int, bool] = {}
+	for key in keys:
+		if limited_tiles.has(key & 0xFFFF):
+			tiles[key & 0xFFFF] = true
+	var jobs := PackedInt32Array()
+	for tile in tiles:
+		for field in limited_tiles[tile]:
+			jobs.append(tile)
+			jobs.append(field)
+	_lower_tiles(jobs, _limit_lead(ambient_accumulation_rate / 60.0) if ambient_accumulation_enabled else 0.0)
+
+## Lower one turn of the limited tiles, if the snow that fell since the last time could already show above its limit.
+## [param fallen] is the snowfall of this frame.
+func _hold_limits_in_storm(fallen: float) -> void:
+	if limited_tiles.is_empty():
+		return
+	limit_turn = (limit_turn + 1) % LIMIT_TURNS
+	# The next look at this turn comes a full round later.
+	if snowfall_offset + fallen * LIMIT_TURNS * 1.5 <= limits_hold_until[limit_turn]:
+		return
+	var lead := _limit_lead(fallen)
+	var jobs := PackedInt32Array()
+	for key in limit_turns[limit_turn]:
+		for field in limited_tiles[key]:
+			jobs.append(key)
+			jobs.append(field)
+		# One exact copy brings the change to the screen, unless a newer edit is still easing in.
+		if settle_frames_left <= 0 and not tile_life.has(key):
+			tile_life[key] = 1
+	_lower_tiles(jobs, lead)
+	limits_hold_until[limit_turn] = snowfall_offset + lead
+
+## How much further than needed to lower limited snow while [param fallen] falls per frame.
+func _limit_lead(fallen: float) -> float:
+	return maxf(LIMIT_LEAD, fallen * LIMIT_TURNS * 3.0)
+
+## Run snow-limit.glsl over [param jobs], pairs of a tile and a field.
+func _lower_tiles(jobs: PackedInt32Array, lead: float) -> void:
+	if jobs.is_empty():
+		return
+	rd.buffer_update(limit_jobs_buffer, 0, jobs.size() * 4, jobs.to_byte_array())
+	var list := rd.compute_list_begin()
+	rd.compute_list_bind_compute_pipeline(list, limit_pipeline)
+	rd.compute_list_bind_uniform_set(list, limit_set, 0)
+	rd.compute_list_set_push_constant(list, PackedFloat32Array([snowfall_offset + lead, 0.0, 0.0, 0.0]).to_byte_array(), 16)
+	@warning_ignore("integer_division")
+	rd.compute_list_dispatch(list, 8, 8, jobs.size() / 2)
+	rd.compute_list_end()
+
+## Keep the snow in the pixel rectangle [param bounds] below a maximum depth for each spot. [param lowest] holds the least
+## compression, from 0 (no limit) to 1 (always bare), of [param grid] values whose first and last lie on the border.
+## Snow that is already deeper is lowered with the next frame.
+func limit_region(bounds: Rect2i, lowest: PackedFloat32Array, grid: Vector2i) -> void:
+	limited_fields[bounds] = {&"grid": grid, &"lowest": lowest}
+	_rebuild_limits()
+
+## Forget the maximum depths of the field at [param bounds]. The snow stays as it is until something raises it.
+func release_limits(bounds: Rect2i) -> void:
+	if limited_fields.erase(bounds):
+		_rebuild_limits()
+
+## Upload the limits of all fields and list the tiles that hold them.
+func _rebuild_limits() -> void:
+	if rd == null: # Headless runs have no GPU. The collision limits its snow without it.
+		return
+	limited_tiles.clear()
+	_free_limits()
+	var fields := PackedInt32Array()
+	var values := PackedFloat32Array()
+	for bounds in limited_fields:
+		var grid: Vector2i = limited_fields[bounds].grid
+		var lowest: PackedFloat32Array = limited_fields[bounds].lowest
+		@warning_ignore("integer_division")
+		_list_limited_tiles(bounds, lowest, grid, fields.size() / 8)
+		fields.append_array([bounds.position.x, bounds.position.y, bounds.end.x, bounds.end.y, values.size(), grid.x, grid.y, 0])
+		values.append_array(lowest)
+	limit_turns.clear()
+	for i in LIMIT_TURNS:
+		limit_turns.append(PackedInt32Array())
+	var jobs := 0
+	var turn := 0
+	for key in limited_tiles:
+		limit_turns[turn].append(key)
+		turn = (turn + 1) % LIMIT_TURNS
+		jobs += limited_tiles[key].size()
+	limits_hold_until.resize(LIMIT_TURNS)
+	limits_due = true
+	if limited_tiles.is_empty():
+		return
+	if not limit_shader.is_valid():
+		var folder: String = get_script().resource_path.get_base_dir().path_join("../compute").simplify_path()
+		limit_shader = rd.shader_create_from_spirv((load(folder.path_join("snow-limit.glsl")) as RDShaderFile).get_spirv())
+		limit_pipeline = rd.compute_pipeline_create(limit_shader)
+	limit_jobs_buffer = rd.storage_buffer_create(8 * jobs)
+	limit_fields_buffer = rd.storage_buffer_create(fields.size() * 4, fields.to_byte_array())
+	limit_values_buffer = rd.storage_buffer_create(values.size() * 4, values.to_byte_array())
+	limit_set = rd.uniform_set_create([_atlas_uniform(), _storage(1, limit_jobs_buffer), _storage(2, limit_fields_buffer),
+			_storage(3, limit_values_buffer)], limit_shader, 0)
+
+## Add the tiles of [param bounds] that hold a limited spot to [member limited_tiles], as field number [param index].
+func _list_limited_tiles(bounds: Rect2i, lowest: PackedFloat32Array, grid: Vector2i, index: int) -> void:
+	var per_pixel := Vector2(grid - Vector2i.ONE) / Vector2(bounds.size)
+	for y in range(bounds.position.y >> 6, ((bounds.end.y - 1) >> 6) + 1):
+		for x in range(bounds.position.x >> 6, ((bounds.end.x - 1) >> 6) + 1):
+			# Every value that a pixel of the tile blends in.
+			var first := Vector2i((Vector2(Vector2i(x, y) * 64 - bounds.position) * per_pixel).floor()).max(Vector2i.ZERO)
+			var last := Vector2i((Vector2(Vector2i(x + 1, y + 1) * 64 - bounds.position) * per_pixel).ceil()).min(grid - Vector2i.ONE)
+			var is_limited := false
+			for row in range(first.y, last.y + 1):
+				for column in range(first.x, last.x + 1):
+					is_limited = is_limited or lowest[row * grid.x + column] > 0.0
+			if is_limited:
+				var key := x | (y << 8)
+				var fields: PackedInt32Array = limited_tiles.get(key, PackedInt32Array())
+				fields.append(index)
+				limited_tiles[key] = fields
+
+## Release the buffers of the limits. The shader stays for the next ones.
+func _free_limits() -> void:
+	for handle: RID in [limit_set, limit_jobs_buffer, limit_fields_buffer, limit_values_buffer]:
+		if handle.is_valid():
+			rd.free_rid(handle)
+	limit_set = RID()
+	limit_jobs_buffer = RID()
+	limit_fields_buffer = RID()
+	limit_values_buffer = RID()
+
+#endregion
 
 ## Only a rebase subtracts stored depth. Ordinary storms move the sampling origin.
 func _smooth_atlas_step(delta: float, rebase := 0.0) -> void:
@@ -834,10 +1018,11 @@ func _exit_tree() -> void:
 		noise_texture_rd.texture_rd_rid = RID()
 	for handle in mip_uniform_sets + displayed_mip_views:
 		rd.free_rid(handle)
+	_free_limits()
 	var slopes := slope_texture.texture_rd_rid
 	slope_texture.texture_rd_rid = RID()
 	for handle in [slopes, slope_pipeline, slope_shader, noise_uniform_set, stamp_set, rim_set, settle_set, smoothing_uniform_set,
-			rim_pipeline, settle_pipeline, rim_shader, settle_shader,
+			rim_pipeline, settle_pipeline, rim_shader, settle_shader, limit_pipeline, limit_shader,
 			scratch_buffer, table_buffer, settle_buffer, field_buffer, motion_buffer, steep_buffer, stamp_buffer, bin_buffer, tile_buffer,
 			noise_image_rd, displayed_atlas_texture, atlas_texture, noise_pipeline,
 			smoothing_pipeline, mipmap_pipeline, pipeline,

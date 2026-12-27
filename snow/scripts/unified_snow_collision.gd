@@ -22,6 +22,11 @@ var shapes: Dictionary[Vector2i, HeightMapShape3D] = {}
 var chunks: Dictionary[Vector2i, Batch.Chunk] = {}
 ## Collision samples that rounded corners lower or remove, for the chunks that have any. Empty without rounded corners.
 var outlines: Dictionary[Vector2i, ChunkOutline] = {}
+## Greatest snow height of each collision vertex in grid cells, row by row, from the maximum depths painted in
+## [member starting_snow]. Empty when the whole field may fill up to [constant SNOW_MAX_HEIGHT].
+var depth_limits := PackedFloat32Array()
+## The painted snow that [member depth_limits] came from.
+var _limits_from: SnowMap
 ## Edits waiting for a worker batch, in order. A stamp is [code]{stamp: Vector4, bounds: Rect2i}[/code] in grid
 ## cells and snowfall is [code]{snowfall: float}[/code].
 var queued_edits: Array[Dictionary] = []
@@ -78,6 +83,7 @@ func _exit_tree() -> void:
 	if Engine.is_editor_hint():
 		return
 	_finish_chunk_workers(false)
+	SnowComputeManager.release_limits(pixels)
 	super._exit_tree()
 
 ## Advance collision by one physics tick. Evaluating and publishing take turns, except when every tick evaluates.
@@ -141,6 +147,40 @@ func _find_outlines() -> void:
 		if not outline.indices.is_empty() or not outline.holes.is_empty():
 			outlines[key] = outline
 
+# ============ MAIN: maximum depth ============
+
+## Take the maximum depths over from [param map], or drop them when it is null or has none. The atlas and the collision
+## get the same values, and both then keep every kind of snow below them: painted snow, drifts, snowfall, refills, rims
+## and slides. Takes effect with the next reset.
+func _use_depth_limits(map: SnowMap) -> void:
+	if map == _limits_from:
+		return
+	_limits_from = map
+	depth_limits = PackedFloat32Array()
+	SnowComputeManager.release_limits(pixels)
+	if map != null and map.has_limits():
+		var limits := map.read_limits()
+		SnowComputeManager.limit_region(pixels, SnowMap.to_compression(limits), map.limit_size)
+		depth_limits = SnowMap.resample(limits, map.limit_size, cells + Vector2i.ONE)
+		for i in depth_limits.size():
+			depth_limits[i] /= spacing
+	for key in chunks:
+		chunks[key].limits = _limits_of_chunk(chunks[key])
+
+## The part of [member depth_limits] over [param chunk], or nothing when the snow may reach the ceiling all over it.
+func _limits_of_chunk(chunk: Batch.Chunk) -> PackedFloat32Array:
+	var result := PackedFloat32Array()
+	if depth_limits.is_empty():
+		return result
+	var is_limited := false
+	for z in chunk.size.y:
+		var first := (chunk.origin.y + z) * (cells.x + 1) + chunk.origin.x
+		var row := depth_limits.slice(first, first + chunk.size.x)
+		result.append_array(row)
+		for limit in row:
+			is_limited = is_limited or limit < chunk.ceiling
+	return result if is_limited else PackedFloat32Array()
+
 ## A reset is a barrier. Discard old results before replacing all buffers.
 func reset_collision_heights(value: float) -> void:
 	_reset_surface(value, PackedFloat32Array())
@@ -152,6 +192,7 @@ func reset_collision_heights(value: float) -> void:
 func initialize_drifts(noise: FastNoiseLite, compression: float, amplitude: float, atlas: Image,
 		pitch: float = 5.0, strength: float = 0.0, wavelength: float = 2.8, waves: float = 0.0) -> void:
 	var map := _open_painted_snow()
+	_use_depth_limits(map)
 	if map == null:
 		var samples := _sample_drifts(noise, compression, amplitude, pitch, strength, wavelength, waves)
 		_reset_surface(compression, samples)
@@ -210,6 +251,8 @@ func _reset_surface(value: float, samples: PackedFloat32Array) -> void:
 					chunk.terrain[z * chunk.size.x + x] = height
 					chunk.baseline = minf(chunk.baseline, height)
 			chunk.refillable = chunk.baseline < chunk.ceiling
+			if not chunk.limits.is_empty():
+				chunk.keep_below_limits()
 		_upload_heights(key)
 
 #endregion

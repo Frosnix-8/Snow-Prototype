@@ -16,6 +16,8 @@ extends Resource
 const MAX_HEIGHT_M := 2.0
 ## Heights between bare ground and full snow. One step is 0.49 mm.
 const STEPS := 4096
+## Maximum depths per metre. They change slowly from spot to spot, so a coarse grid is enough.
+const LIMIT_DENSITY := 2
 ## Heights per metre of a new map. Twice the density of the collision, so each collision vertex reads one height.
 const DEFAULT_DENSITY := 8
 
@@ -31,6 +33,11 @@ const FILE_SUFFIX := "_snow"
 ## Strength of the wind drifts that each match lays over this snow, from 0 for exactly the painted snow to 1 for drifts as
 ## tall as on fields without painted snow.
 @export_storage var weathering := 1.0
+## The greatest depth that the snow may ever have in each spot, as a lossless picture like [member picture]. Empty when
+## the whole field may fill up to [constant MAX_HEIGHT_M]. Use [method read_limits] instead of reading this.
+@export_storage var limit_picture := PackedByteArray()
+## Number of maximum depths along X and Z. They cover the same area as the heights, with far fewer values.
+@export_storage var limit_size := Vector2i.ZERO
 ## Any text that stands for the rest of the map, such as its walls. It becomes part of [method fingerprint], so peers also
 ## notice a map that differs in something other than snow. The snow itself never uses it.
 @export_storage var version := ""
@@ -64,26 +71,55 @@ func find_problem(field_metres: Vector2) -> String:
 		return "it was painted for %s x %s m, but the field is %s x %s m" % [metres.x, metres.y, field_metres.x, field_metres.y]
 	if read_heights().is_empty():
 		return "the picture inside the file is damaged"
+	if has_limits() and read_limits().is_empty():
+		return "its maximum depths are damaged"
 	return ""
 
 ## Unpack the heights in metres, or nothing when the file is damaged.
 func read_heights() -> PackedFloat32Array:
+	return _unpack(picture, size)
+
+## Pack heights in metres. [param grid] is the number of heights along X and Z, over a field of [param field_metres].
+func write_heights(heights: PackedFloat32Array, grid: Vector2i, field_metres: Vector2) -> void:
+	picture = _pack(heights, grid)
+	size = grid
+	metres = field_metres
+	emit_changed()
+
+## True when this map limits the depth of the snow somewhere.
+func has_limits() -> bool:
+	return not limit_picture.is_empty()
+
+## Unpack the maximum depths in metres. Empty without limits, or when they are damaged.
+func read_limits() -> PackedFloat32Array:
+	return _unpack(limit_picture, limit_size)
+
+## Pack maximum depths in metres, over the same field as the heights. [constant MAX_HEIGHT_M] means no limit. An array
+## without a single limit removes them all, and the field then costs and plays as if there had never been any.
+func write_limits(limits: PackedFloat32Array, grid: Vector2i) -> void:
+	var is_limited := Array(limits).any(func(limit: float) -> bool: return limit < MAX_HEIGHT_M)
+	limit_picture = _pack(limits, grid) if is_limited else PackedByteArray()
+	limit_size = grid if is_limited else Vector2i.ZERO
+	emit_changed()
+
+## Unpack the [param grid] of metres in a lossless picture, or nothing when [param file] is damaged.
+static func _unpack(file: PackedByteArray, grid: Vector2i) -> PackedFloat32Array:
 	var heights := PackedFloat32Array()
 	var image := Image.new()
 	# Check the signature first. Godot reports its own errors for anything that is not a PNG.
-	if picture.size() < 8 or picture.slice(1, 4).get_string_from_ascii() != "PNG" \
-			or image.load_png_from_buffer(picture) != OK or image.get_size() != size \
+	if file.size() < 8 or file.slice(1, 4).get_string_from_ascii() != "PNG" \
+			or image.load_png_from_buffer(file) != OK or image.get_size() != grid \
 			or image.get_format() != Image.FORMAT_LA8:
 		return heights
 	var steps := image.get_data()
-	heights.resize(size.x * size.y)
+	heights.resize(grid.x * grid.y)
 	const STEP_M := MAX_HEIGHT_M / STEPS
 	for i in heights.size():
 		heights[i] = minf(steps.decode_u16(i * 2) * STEP_M, MAX_HEIGHT_M)
 	return heights
 
-## Pack heights in metres. [param grid] is the number of heights along X and Z, over a field of [param field_metres].
-func write_heights(heights: PackedFloat32Array, grid: Vector2i, field_metres: Vector2) -> void:
+## Pack a [param grid] of metres into a lossless picture.
+static func _pack(heights: PackedFloat32Array, grid: Vector2i) -> PackedByteArray:
 	assert(heights.size() == grid.x * grid.y)
 	var steps := PackedByteArray()
 	steps.resize(heights.size() * 2)
@@ -91,10 +127,7 @@ func write_heights(heights: PackedFloat32Array, grid: Vector2i, field_metres: Ve
 	for i in heights.size():
 		steps.encode_u16(i * 2, clampi(roundi(heights[i] * STEPS_PER_M), 0, STEPS))
 	# The low and the high byte become grey and alpha, which PNG predicts like one 16-bit value.
-	picture = Image.create_from_data(grid.x, grid.y, false, Image.FORMAT_LA8, steps).save_png_to_buffer()
-	size = grid
-	metres = field_metres
-	emit_changed()
+	return Image.create_from_data(grid.x, grid.y, false, Image.FORMAT_LA8, steps).save_png_to_buffer()
 
 ## Heights of [param grid] on another grid over the same field, blended between the nearest four.
 static func resample(heights: PackedFloat32Array, grid: Vector2i, wanted: Vector2i) -> PackedFloat32Array:

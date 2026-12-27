@@ -179,8 +179,7 @@ func _fight() -> void:
 
 ## Reset, apply [param edits] and step both sides until they rest.
 func _run(edits: Callable, frames := 150) -> void:
-	SnowSurfaceManager.reset_all_snow(START)
-	gpu.publish_initial_atlas()
+	_reset()
 	edits.call()
 	for frame in frames:
 		var start := Time.get_ticks_usec()
@@ -202,6 +201,11 @@ func _run(edits: Callable, frames := 150) -> void:
 		gpu._process(1.0 / 60.0)
 		await get_tree().process_frame
 	atlas = gpu.rd.texture_get_data(gpu.displayed_atlas_texture, 0)
+
+## Put the snow back to the start of a scenario.
+func _reset() -> void:
+	SnowSurfaceManager.reset_all_snow(START)
+	gpu.publish_initial_atlas()
 
 ## Collision height at a position in metres, from the nearest sample.
 func _ground(at: Vector2) -> float:
