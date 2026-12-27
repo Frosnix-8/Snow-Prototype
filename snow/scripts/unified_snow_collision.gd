@@ -11,6 +11,8 @@ extends "unified_snow_weather.gd"
 
 ## Independent height storage and worker implementation.
 const Batch = preload("snow_chunk_batch.gd")
+## Spreads the work at the start of a match over all cores.
+const Rows = preload("snow_rows.gd")
 const BACKGROUND_INTERVAL := 8
 
 ## Maximum number of intervals along a collision chunk edge.
@@ -129,22 +131,48 @@ func _build_shapes() -> void:
 ## Note for each chunk which samples lie on the sloping edge or outside of the rounded corners.
 func _find_outlines() -> void:
 	var radius := Outline.usable_radius(metres, corner_radius)
+	var crossed := chunks.keys().filter(func(key: Vector2i) -> bool: return not _is_inside_outline(chunks[key], radius))
+	var found: Array[ChunkOutline] = []
+	found.resize(crossed.size())
+	Rows.each(crossed.size(), func(i: int) -> void: found[i] = _trace_outline(chunks[crossed[i]], radius))
+	for i in crossed.size():
+		if not found[i].indices.is_empty() or not found[i].holes.is_empty():
+			outlines[crossed[i]] = found[i]
+
+## The samples of [param chunk] that the outline lowers or removes.
+func _trace_outline(chunk: Batch.Chunk, radius: float) -> ChunkOutline:
 	# Every cell that the outline crosses needs all its corners, and none lies farther out than a cell is wide.
 	var cell_diagonal := spacing * sqrt(2.0)
-	for key in chunks:
-		var chunk := chunks[key]
-		var outline := ChunkOutline.new()
-		for z in chunk.size.y:
-			for x in chunk.size.x:
-				var place := Vector2(chunk.origin + Vector2i(x, z)) * spacing - metres * 0.5
-				var inside := Outline.distance(place, metres, radius)
-				if inside < -cell_diagonal:
-					outline.holes.append(z * chunk.size.x + x)
-				elif inside < Outline.EDGE_M:
-					outline.indices.append(z * chunk.size.x + x)
-					outline.shares.append(maxf(inside, 0.0) / Outline.EDGE_M)
-		if not outline.indices.is_empty() or not outline.holes.is_empty():
-			outlines[key] = outline
+	var field_metres := metres
+	var step := spacing
+	var origin := chunk.origin
+	var size := chunk.size
+	var indices := PackedInt32Array()
+	var shares := PackedFloat32Array()
+	var holes := PackedInt32Array()
+	for z in size.y:
+		for x in size.x:
+			var place := Vector2(origin + Vector2i(x, z)) * step - field_metres * 0.5
+			var inside := Outline.distance(place, field_metres, radius)
+			if inside < -cell_diagonal:
+				holes.append(z * size.x + x)
+			elif inside < Outline.EDGE_M:
+				indices.append(z * size.x + x)
+				shares.append(maxf(inside, 0.0) / Outline.EDGE_M)
+	var outline := ChunkOutline.new()
+	outline.indices = indices
+	outline.shares = shares
+	outline.holes = holes
+	return outline
+
+## Whether the outline leaves every sample of [param chunk] alone. The field has no hollow corners, so no sample in
+## between lies closer to the outline than the nearest corner of the chunk. A millimetre covers rounding.
+func _is_inside_outline(chunk: Batch.Chunk, radius: float) -> bool:
+	for corner: Vector2i in [Vector2i.ZERO, Vector2i(1, 0), Vector2i(0, 1), Vector2i.ONE]:
+		var place := Vector2(chunk.origin + corner * (chunk.size - Vector2i.ONE)) * spacing - metres * 0.5
+		if Outline.distance(place, metres, radius) < Outline.EDGE_M + 0.001:
+			return false
+	return true
 
 ## A reset is a barrier. Discard old results before replacing all buffers.
 func reset_collision_heights(value: float) -> void:
@@ -202,21 +230,36 @@ func _reset_surface(value: float, samples: PackedFloat32Array) -> void:
 	pending_shapes.clear()
 	scoop_hints.clear()
 	pending_snowfall = 0.0
-	for key in chunks:
-		var chunk := chunks[key]
-		chunk.reset(value)
-		if not samples.is_empty():
-			chunk.terrain.resize(chunk.size.x * chunk.size.y)
-			# Track the lowest starting height for the snowfall saturation test.
-			chunk.baseline = chunk.ceiling
-			for z in chunk.size.y:
-				var row := (chunk.origin.y + z) * (cells.x + 1) + chunk.origin.x
-				for x in chunk.size.x:
-					var height := chunk.ceiling * (1.0 - samples[row + x])
-					chunk.terrain[z * chunk.size.x + x] = height
-					chunk.baseline = minf(chunk.baseline, height)
-			chunk.refillable = chunk.baseline < chunk.ceiling
-		_upload_heights(key)
+	var keys := chunks.keys()
+	var uploads: Array[PackedFloat32Array] = []
+	uploads.resize(keys.size())
+	# Each job changes only its own chunk. The physics shapes belong to the main thread.
+	Rows.each(keys.size(), func(i: int) -> void:
+		_reset_chunk(chunks[keys[i]], value, samples)
+		uploads[i] = _shape_heights(keys[i]))
+	for i in keys.size():
+		shapes[keys[i]].map_data = uploads[i]
+
+## Give [param chunk] its starting heights: its part of [param samples], or level snow at [param value] without any.
+func _reset_chunk(chunk: Batch.Chunk, value: float, samples: PackedFloat32Array) -> void:
+	chunk.reset(value)
+	if samples.is_empty():
+		return
+	var size := chunk.size
+	var ceiling := chunk.ceiling
+	var terrain := PackedFloat32Array()
+	terrain.resize(size.x * size.y)
+	# Track the lowest starting height for the snowfall saturation test.
+	var lowest := ceiling
+	for z in size.y:
+		var row := (chunk.origin.y + z) * (cells.x + 1) + chunk.origin.x
+		for x in size.x:
+			var height := ceiling * (1.0 - samples[row + x])
+			terrain[z * size.x + x] = height
+			lowest = minf(lowest, height)
+	chunk.terrain = terrain
+	chunk.baseline = lowest
+	chunk.refillable = lowest < ceiling
 
 #endregion
 
@@ -534,10 +577,14 @@ func _publish_shape(key: Vector2i) -> void:
 	pending_shapes.erase(key)
 	_published_cache = PackedFloat32Array()
 
-## NaN samples are holes. Keep worker data and gameplay bounds unpadded.
+## Hand the heights of a chunk to its physics shape.
 func _upload_heights(key: Vector2i) -> void:
-	var shape := shapes[key]
-	var side := shape.map_width
+	shapes[key].map_data = _shape_heights(key)
+
+## The heights of a chunk as its physics shape needs them. NaN samples are holes. Keep worker data and gameplay bounds
+## unpadded.
+func _shape_heights(key: Vector2i) -> PackedFloat32Array:
+	var side := shapes[key].map_width
 	var chunk := chunks[key]
 	var samples := chunk.collision_heights()
 	if outlines.has(key):
@@ -557,7 +604,7 @@ func _upload_heights(key: Vector2i) -> void:
 		tail.resize(side * (side - chunk.size.y))
 		tail.fill(NAN)
 		samples.append_array(tail)
-	shape.map_data = samples
+	return samples
 
 ## Assemble the heights of every chunk into one grid. Holes count as height 0.
 func _read_published_heights() -> PackedFloat32Array:
