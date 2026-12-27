@@ -29,6 +29,9 @@ var outlines: Dictionary[Vector2i, ChunkOutline] = {}
 var depth_limits := PackedFloat32Array()
 ## The painted snow that [member depth_limits] came from.
 var _limits_from: SnowMap
+## Rise of the ground under every sample, for each chunk of a sloped field, in the units of the physics shape. The workers
+## never see it: snow is edited as if the ground were level. Empty on level ground.
+var rises: Dictionary[Vector2i, PackedFloat32Array] = {}
 ## Edits waiting for a worker batch, in order. A stamp is [code]{stamp: Vector4, bounds: Rect2i}[/code] in grid
 ## cells and snowfall is [code]{snowfall: float}[/code].
 var queued_edits: Array[Dictionary] = []
@@ -128,6 +131,26 @@ func _build_shapes() -> void:
 			chunks[origin / chunk_cells] = Batch.Chunk.new(origin, size + Vector2i.ONE, bounds, SNOW_MAX_HEIGHT / spacing)
 	if corner_radius > 0.0:
 		_find_outlines()
+	if is_sloped():
+		_find_rises()
+
+## Work out once how far the ground under each sample lies above the origin of the field.
+func _find_rises() -> void:
+	for key in chunks:
+		var chunk := chunks[key]
+		var rise := PackedFloat32Array()
+		for z in chunk.size.y:
+			for x in chunk.size.x:
+				var place := Vector2(chunk.origin + Vector2i(x, z)) * spacing - metres * 0.5
+				rise.append(ground_rise(place.x, place.y) / spacing)
+		rises[key] = rise
+
+## The samples of a chunk moved up onto its sloped ground. Holes stay holes.
+func _lay_on_slope(samples: PackedFloat32Array, rise: PackedFloat32Array) -> PackedFloat32Array:
+	var result := samples.duplicate()
+	for i in result.size():
+		result[i] += rise[i]
+	return result
 
 ## Note for each chunk which samples lie on the sloping edge or outside of the rounded corners.
 func _find_outlines() -> void:
@@ -601,6 +624,8 @@ func _shape_heights(key: Vector2i) -> PackedFloat32Array:
 	var samples := chunk.collision_heights()
 	if outlines.has(key):
 		samples = outlines[key].apply(samples)
+	if rises.has(key):
+		samples = _lay_on_slope(samples, rises[key])
 	var width := chunk.size.x
 	if width < side:
 		var padded := PackedFloat32Array()
@@ -618,7 +643,7 @@ func _shape_heights(key: Vector2i) -> PackedFloat32Array:
 		samples.append_array(tail)
 	return samples
 
-## Assemble the heights of every chunk into one grid. Holes count as height 0.
+## Assemble the heights of every chunk above its ground into one grid. Holes count as height 0.
 func _read_published_heights() -> PackedFloat32Array:
 	var result := PackedFloat32Array()
 	var pitch := cells.x + 1
@@ -627,11 +652,14 @@ func _read_published_heights() -> PackedFloat32Array:
 		var chunk := chunks[key]
 		var published := shapes[key].map_data
 		var stride := shapes[key].map_width
+		var rise: PackedFloat32Array = rises.get(key, PackedFloat32Array())
 		var width := chunk.size.x
 		for z in chunk.size.y:
 			var row: int = (chunk.origin.y + z) * pitch + chunk.origin.x
 			for x in width:
 				var height := published[z * stride + x]
+				if not rise.is_empty():
+					height -= rise[z * width + x]
 				result[row + x] = 0.0 if is_nan(height) else height * spacing
 	return result
 

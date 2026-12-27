@@ -101,7 +101,11 @@ func _stamp_here(world_position: Vector3, diameter: float, depth: float, mode: S
 func _ground_height(world_position: Vector3) -> float:
 	var up := global_basis.z.cross(global_basis.x)
 	var way := world_position - global_position
-	return global_position.y - (up.x * way.x + up.z * way.z) / up.y
+	var level := global_position.y - (up.x * way.x + up.z * way.z) / up.y
+	if not is_sloped():
+		return level
+	var place := to_local(world_position)
+	return level + ground_rise(place.x, place.z)
 
 ## True when a circle of [param radius] metres around a place reaches this field.
 func _is_touched_by(world_position: Vector3, radius: float) -> bool:
@@ -129,7 +133,7 @@ func _stamp_contact(world_position: Vector3, contact_height: float, clearance: f
 ## Turn a world-space height into a depth below full snow, then stamp it. Heights above the snow do nothing.
 func _compress_to_height(world_position: Vector3, height: float, diameter: float, mode := StampMode.BOTH, max_depth := 1.0,
 		displaced := Physics.DISPLACED_SHARE) -> void:
-	var local_height := to_local(Vector3(world_position.x, height, world_position.z)).y
+	var local_height := to_snow(Vector3(world_position.x, height, world_position.z)).y
 	var depth := clampf(1.0 - local_height / SNOW_MAX_HEIGHT, 0.0, max_depth)
 	if depth > 0.0:
 		compress_by_depth(world_position, depth, diameter, mode, displaced)
