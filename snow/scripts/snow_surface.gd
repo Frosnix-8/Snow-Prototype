@@ -90,6 +90,11 @@ func _exit_tree() -> void:
 ## [param displaced] is the share of the removed snow that piles up around the stamp. Pass 0 when the snow is taken away.
 @abstract func compress_to_height(world_position: Vector3, height: float, diameter: float, mode := StampMode.BOTH, displaced := Physics.DISPLACED_SHARE) -> void
 
+## Press one piece of a path that is dug in many overlapping stamps, like the tunnel of a Diggerball. The same as
+## [method compress_to_height], but physical snow beside the path starts to slide only once the digging has paused.
+func dig_path(world_position: Vector3, height: float, diameter: float) -> void:
+	compress_to_height(world_position, height, diameter)
+
 ## Press snow down to a normalized depth, whatever the height of [param world_position].
 @abstract func compress_by_depth(world_position: Vector3, depth: float, diameter: float, mode := StampMode.BOTH, displaced := Physics.DISPLACED_SHARE) -> void
 

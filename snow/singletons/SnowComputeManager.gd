@@ -165,6 +165,10 @@ var motion_buffer := RID()
 var steep_buffer := RID()
 ## Remaining steps of each settling tile. Keys are the tile coordinates with the field index above bit 16.
 var settling: Dictionary[int, int] = {}
+## Tiles beside a path that is still being dug, with the keys of [member settling]. They start to settle once it pauses.
+var waiting_tiles: Dictionary[int, bool] = {}
+## Seconds since the last piece of a path was drawn.
+var path_pause := 0.0
 ## Pixel rectangle of each settling field and its index in the field buffer.
 var settling_fields: Dictionary[Rect2i, int] = {}
 ## Settling steps that are due. Kept below two, so a slow frame cannot cause a burst of steps.
@@ -342,6 +346,7 @@ func _create_atlas(initial_value: float = 0.0) -> void:
 	pending_stamps.clear()
 	_stamps_mutex.unlock()
 	settling.clear()
+	waiting_tiles.clear()
 	settling_fields.clear()
 	_set_snowfall(0.0)
 	_invalidate_all()
@@ -548,7 +553,8 @@ func _process(delta: float) -> void:
 	if not regional_updates and not stamps.is_empty():
 		_invalidate_all()
 	if not stamps.is_empty():
-		_apply_pending_stamps(stamps)
+		_draw_stamps(stamps)
+	_release_path(delta)
 	_settle_snow(delta)
 	var rebase := 0.0
 	if ambient_accumulation_enabled and ambient_accumulation_rate > 0.0:
@@ -600,8 +606,9 @@ func _upload_table(keys: PackedInt32Array) -> void:
 		table[((keys[i] >> 8) & 255) * side + (keys[i] & 255)] = i
 	rd.buffer_update(table_buffer, 0, table.size() * 4, table.to_byte_array())
 
-## Keep the tiles around a physical stamp settling for a while. [param lo] and [param hi] are inclusive pixels.
-func _wake_tiles(lo: Vector2i, hi: Vector2i, bounds: Rect2i, pixels_per_metre: Vector2) -> void:
+## Keep the tiles around a physical stamp settling for a while. [param lo] and [param hi] are inclusive pixels. With
+## [param waits], tiles that rest go on resting until the path is dug.
+func _wake_tiles(lo: Vector2i, hi: Vector2i, bounds: Rect2i, pixels_per_metre: Vector2, waits: bool) -> void:
 	if rd == null: # Headless runs have no GPU.
 		return
 	if not settling_fields.has(bounds):
@@ -620,7 +627,21 @@ func _wake_tiles(lo: Vector2i, hi: Vector2i, bounds: Rect2i, pixels_per_metre: V
 	var field := settling_fields[bounds] << 16
 	for y in range(lo.y >> 6, (hi.y >> 6) + 1):
 		for x in range(lo.x >> 6, (hi.x >> 6) + 1):
-			settling[x | (y << 8) | field] = steps
+			var key := x | (y << 8) | field
+			if waits:
+				waiting_tiles[key] = true
+			else:
+				settling[key] = steps
+
+## Let the tiles beside a path settle once the digging has paused, like the collision does.
+func _release_path(delta: float) -> void:
+	path_pause += delta
+	if waiting_tiles.is_empty() or path_pause < Physics.PATH_PAUSE_S:
+		return
+	var steps := ceili(Physics.SETTLE_SECONDS * PHYSICS_RATE)
+	for key in waiting_tiles:
+		settling[key] = steps
+	waiting_tiles.clear()
 
 ## Forget the tiles whose snow has come to rest, so that they no longer cost anything. [param data] is the motion buffer
 ## as it was after step [param seen]. It arrives a few frames late, which only delays this.
@@ -701,6 +722,21 @@ func _upload_stamps(data: PackedByteArray, bins: PackedByteArray) -> void:
 	rd.buffer_update(stamp_buffer, 0, data.size(), data)
 	rd.buffer_update(bin_buffer, 0, bins.size(), bins)
 
+## Draw the stamps of a frame in order. Stamps drawn together pile up their rims together, so every piece of a path is
+## drawn alone. Otherwise the frame rate and the network would shape its walls.
+func _draw_stamps(stamps: Array[Dictionary]) -> void:
+	var together: Array[Dictionary] = []
+	for stamp in stamps:
+		if stamp.waits:
+			if not together.is_empty():
+				_apply_pending_stamps(together)
+				together = []
+			_apply_pending_stamps([stamp])
+		else:
+			together.append(stamp)
+	if not together.is_empty():
+		_apply_pending_stamps(together)
+
 ## Each tile owns its pixels. Preserve insertion order for mixed compression and refill.
 func _apply_pending_stamps(stamps: Array[Dictionary]) -> void:
 	var bins: Dictionary[int, Array] = {}
@@ -721,7 +757,9 @@ func _apply_pending_stamps(stamps: Array[Dictionary]) -> void:
 		if lo.x > hi.x or lo.y > hi.y:
 			continue
 		if metres > 0.0:
-			_wake_tiles(lo, hi, bounds, pixels_per_metre)
+			_wake_tiles(lo, hi, bounds, pixels_per_metre, stamp.waits)
+			if stamp.waits:
+				path_pause = 0.0
 		for y in range(lo.y >> 6, (hi.y >> 6) + 1):
 			for x in range(lo.x >> 6, (hi.x >> 6) + 1):
 				var key := x | (y << 8)
@@ -786,8 +824,9 @@ func request_stamp(atlas_uv: Vector2, radius_uv: float, value: float, operation:
 ## [param metres] is the radius on the ground. Leave it at zero to press without physical snow.
 ## [param displaced] is the share of the removed snow that piles up around the stamp.
 ## [param lift] raises the floor of a stamp that presses, as a share of the full height.
+## [param waits] keeps the snow around it from sliding until the path that it belongs to is dug.
 func request_region_stamp(uv: Vector2, radii: Vector2, value: float, operation: int, bounds: Rect2i,
-		metres := 0.0, displaced := 0.0, lift := 0.0) -> void:
+		metres := 0.0, displaced := 0.0, lift := 0.0, waits := false) -> void:
 	if radii.x <= 0 or radii.y <= 0 or value <= 0:
 		return
 	bounds = bounds.intersection(Rect2i(Vector2i.ZERO, Vector2i.ONE * atlas_resolution))
@@ -799,7 +838,7 @@ func request_region_stamp(uv: Vector2, radii: Vector2, value: float, operation: 
 	_stamps_mutex.lock()
 	pending_stamps.append({&"uv": uv, &"radii": radii, &"value": value, &"operation": operation,
 			&"bounds": bounds, &"metres": metres, &"displaced": displaced if operation == OP_MAX_COMPRESS else 0.0,
-			&"lift": lift})
+			&"lift": lift, &"waits": waits})
 	_stamps_mutex.unlock()
 
 ## Bytes of one stamp in the format of snow-stamp.glsl and snow-rim.glsl.

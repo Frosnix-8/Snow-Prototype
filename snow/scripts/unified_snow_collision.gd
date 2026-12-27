@@ -30,6 +30,10 @@ var physical := Physics.is_enabled()
 ## Cells that may still slide. They keep batches coming until the snow rests. The keys are the chunks that a group
 ## of cells needs, as an inclusive first and last chunk. See [member Batch.Cluster.leftover].
 var loose_cells: Dictionary[Rect2i, Dictionary] = {}
+## Like [member loose_cells], for the walls of a path that is still being dug. They join them once it pauses.
+var waiting_cells: Dictionary[Rect2i, Dictionary] = {}
+## Seconds since the last piece of a path was queued.
+var path_pause := 0.0
 ## Chunks currently being evaluated.
 var batch: Batch
 ## WorkerThreadPool handle, or -1 when no group is running.
@@ -86,6 +90,7 @@ func _update_collision(delta: float) -> void:
 	if group_id >= 0 and WorkerThreadPool.is_group_task_completed(group_id):
 		_finish_chunk_workers()
 	_collect_snowfall(delta)
+	path_pause += delta
 	if ticks % maxi(1, collision_update_ratio) == 0 and group_id < 0:
 		_start_chunk_workers()
 		if collision_update_ratio <= 1:
@@ -191,6 +196,7 @@ func _reset_surface(value: float, samples: PackedFloat32Array) -> void:
 	_published_cache = PackedFloat32Array()
 	queued_edits.clear()
 	loose_cells.clear()
+	waiting_cells.clear()
 	last_upload.clear()
 	upload_turn = 0
 	pending_shapes.clear()
@@ -219,8 +225,10 @@ func _reset_surface(value: float, samples: PackedFloat32Array) -> void:
 ## Queue one circular edit in 0–1 field coordinates, matching the profile of the atlas stamp.
 ## [param displaced] is the share of the removed snow that piles up around the stamp, for physical snow.
 ## [param lift] raises the floor of the stamp, as a share of the full height.
+## [param waits] keeps the snow around the stamp from sliding until the path that it belongs to is dug.
 ## Returns the touched sample bounds. A negative size means nothing was queued.
-func queue_collision_stamp(local_uv: Vector2, diameter: float, depth: float, add := false, displaced := 0.0, lift := 0.0) -> Rect2i:
+func queue_collision_stamp(local_uv: Vector2, diameter: float, depth: float, add := false, displaced := 0.0, lift := 0.0,
+		waits := false) -> Rect2i:
 	var empty := Rect2i(0, 0, -1, -1)
 	if allocation_failed or no_collision or diameter <= 0 or depth <= 0:
 		return empty
@@ -235,7 +243,9 @@ func queue_collision_stamp(local_uv: Vector2, diameter: float, depth: float, add
 	var bounds := Rect2i(first, last - first)
 	# The sign of the last component tells the worker whether to add or compress.
 	var stamp := Vector4(center.x, center.y, reach, -depth if add else depth)
-	queued_edits.append({&"stamp": stamp, &"bounds": bounds, &"displaced": displaced, &"lift": lift})
+	queued_edits.append({&"stamp": stamp, &"bounds": bounds, &"displaced": displaced, &"lift": lift, &"waits": waits})
+	if waits:
+		path_pause = 0.0
 	return bounds
 
 ## Queue the snowfall collected so far, keeping it in order with the stamps around it.
@@ -257,6 +267,8 @@ func _start_chunk_workers() -> void:
 	_queue_snowfall()
 	if not physical:
 		loose_cells.clear()
+		waiting_cells.clear()
+	_release_path()
 	if queued_edits.is_empty() and loose_cells.is_empty():
 		return
 	batch = Batch.new()
@@ -303,6 +315,21 @@ func _start_chunk_workers() -> void:
 		for i in count:
 			batch.run(i)
 		_finish_chunk_workers()
+
+## Let the walls of a path slide once the digging has paused. All of them start in the same batch.
+func _release_path() -> void:
+	if waiting_cells.is_empty() or path_pause < Physics.PATH_PAUSE_S:
+		return
+	_merge_cells(waiting_cells, loose_cells)
+	waiting_cells = {}
+
+## Add cells, grouped by the chunks that they need, to others.
+func _merge_cells(cells_by_span: Dictionary[Rect2i, Dictionary], into: Dictionary[Rect2i, Dictionary]) -> void:
+	for span in cells_by_span:
+		if into.has(span):
+			into[span].merge(cells_by_span[span])
+		else:
+			into[span] = cells_by_span[span]
 
 ## Physical snow crosses chunk borders. Chunks reached by the same stamp or slide form a cluster, and each cluster
 ## goes to one worker.
@@ -352,11 +379,13 @@ func _start_cluster_workers() -> void:
 				cluster.events.append(operation)
 				cluster.shares.append(0.0)
 				cluster.lifts.append(0.0)
+				cluster.waits.append(0)
 		else:
 			var cluster := clusters[_find_root(stamp_chunks[i], parents)]
 			cluster.events.append(operation)
 			cluster.shares.append(queued_edits[i].displaced)
 			cluster.lifts.append(queued_edits[i].lift)
+			cluster.waits.append(int(queued_edits[i].waits))
 	if snowfall > 0.0:
 		for key in chunks:
 			if not parents.has(key) and chunks[key].refillable:
@@ -417,11 +446,8 @@ func _finish_chunk_workers(publish: bool = true) -> void:
 			if chunk.changed:
 				pending_shapes[key] = true
 		for cluster in batch.clusters:
-			for span in cluster.leftover:
-				if loose_cells.has(span):
-					loose_cells[span].merge(cluster.leftover[span])
-				else:
-					loose_cells[span] = cluster.leftover[span]
+			_merge_cells(cluster.leftover, loose_cells)
+			_merge_cells(cluster.waiting, waiting_cells)
 	queued_edits = queued_edits.slice(submitted)
 	submitted = 0
 	batch = null

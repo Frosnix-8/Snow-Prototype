@@ -50,6 +50,7 @@ func set_physical(enabled: bool) -> void:
 	# Headless runs have no GPU.
 	SnowComputeManager.physical = enabled and SnowComputeManager.rd != null
 	SnowComputeManager.settling.clear()
+	SnowComputeManager.waiting_tiles.clear()
 	for surface in surfaces:
 		surface.physical = enabled
 

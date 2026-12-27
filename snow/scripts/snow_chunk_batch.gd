@@ -163,15 +163,19 @@ class Cluster:
 
 	## Snapshots owned by this worker, by chunk coordinates.
 	var chunks: Dictionary[Vector2i, Chunk] = {}
-	## Ordered events in the format of [member Chunk.events], with the displaced share and the lift of each.
+	## Ordered events in the format of [member Chunk.events], with the displaced share and the lift of each, and 1 for those
+	## whose snow must not slide yet.
 	var events: Array[Vector4] = []
 	var shares := PackedFloat32Array()
 	var lifts := PackedFloat32Array()
+	var waits := PackedByteArray()
 	## Cells that may slide in this batch.
 	var loose: Dictionary[Vector2i, bool] = {}
 	## Cells left for the next batch, grouped by the chunks they need. Each key is an inclusive first and last chunk.
 	## Sorting them here keeps the main thread from walking through every cell.
 	var leftover: Dictionary[Rect2i, Dictionary] = {}
+	## Cells beside a path that is still being dug, grouped like [member leftover]. They slide in a later batch.
+	var waiting: Dictionary[Rect2i, Dictionary] = {}
 	## Samples that may be edited, across the whole field.
 	var bounds: Rect2i
 	var chunk_cells: int
@@ -194,15 +198,21 @@ class Cluster:
 	## Apply the events in order, let the snow settle, then hand the result back to the chunks.
 	func run() -> void:
 		_open()
+		var ready := loose
+		var path: Dictionary[Vector2i, bool] = {}
 		for i in events.size():
 			var event := events[i]
+			loose = path if waits[i] else ready
 			if event.z == 0.0:
 				fallen += event.w
 			elif event.w < 0.0:
 				_add(event)
 			else:
 				_press(event, shares[i], lifts[i] * ceiling)
+		loose = ready
 		_settle()
+		for cell in path:
+			_keep_cell(cell, waiting)
 		_close()
 
 	## Current height of a window index. NAN stays NAN, and fails every comparison.
@@ -508,13 +518,17 @@ class Cluster:
 		for i in later:
 			var cell := _cell(i)
 			if bounds.has_point(cell):
-				# A sample on a chunk edge belongs to both chunks.
-				var first := (cell - Vector2i.ONE * (PAD + 1)).max(Vector2i.ZERO) / chunk_cells
-				var last := ((cell + Vector2i.ONE * PAD) / chunk_cells).min(grid - Vector2i.ONE)
-				var span := Rect2i(first, last - first)
-				if not leftover.has(span):
-					leftover[span] = {}
-				leftover[span][cell] = true
+				_keep_cell(cell, leftover)
+
+	## Keep a cell for a later batch, under the chunks that it needs.
+	func _keep_cell(cell: Vector2i, into: Dictionary[Rect2i, Dictionary]) -> void:
+		# A sample on a chunk edge belongs to both chunks.
+		var first := (cell - Vector2i.ONE * (PAD + 1)).max(Vector2i.ZERO) / chunk_cells
+		var last := ((cell + Vector2i.ONE * PAD) / chunk_cells).min(grid - Vector2i.ONE)
+		var span := Rect2i(first, last - first)
+		if not into.has(span):
+			into[span] = {}
+		into[span][cell] = true
 
 ## Independent groups of chunks for [method run_cluster]. Their chunks are also listed in [member work].
 var clusters: Array[Cluster] = []
