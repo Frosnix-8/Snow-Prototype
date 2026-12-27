@@ -4,8 +4,8 @@ extends "unified_snow_patches.gd"
 ## Unified snow, layer 6 of 6. Mesh grids chosen per leaf instead of one fixed plane per level.
 ##
 ## [i]Regular[/i] grids, the default, halve their spacing at each split so neighbours always line up. [i]Irregular[/i]
-## grids follow the projected size on screen and are experimental. Every grid is built while loading, so moving the
-## camera only swaps meshes.
+## grids follow the projected size on screen and are experimental. Every grid that the settings of the field can ask for
+## is built while loading, so moving the camera only swaps meshes.
 
 ## Adaptive meshes use normalized dimensions. The shader expands them to each patch.
 const GRID_AXES: Array[int] = [1, 2, 3, 4, 5, 6, 8, 10, 13, 16, 20, 25, 32, 40, 51, 64, 81, 102, 128, 161, 203, 256, 323, 406, 512]
@@ -80,22 +80,33 @@ var adaptive_frustum_inside := Vector3.ZERO
 
 ## Immutable once uploaded. Shader parameters supply each patch's world size.
 class GridLibrary extends RefCounted:
+	## Finished grids by their number of intervals along X and Z.
 	var meshes: Dictionary[Vector2i, PlaneMesh] = {}
+	## Whether the grids carry coordinates for a lightmap.
+	var lightmapped: bool
 
-	func _init(lightmapped: bool) -> void:
-		for x in GRID_AXES:
-			for z in GRID_AXES:
-				var mesh := PlaneMesh.new()
-				mesh.size = Vector2.ONE
-				mesh.subdivide_width = x - 1
-				mesh.subdivide_depth = z - 1
-				if lightmapped:
-					mesh.uv2_padding = 0.0
-					mesh.add_uv2 = true
-				mesh.get_rid()
-				meshes[Vector2i(x, z)] = mesh
+	func _init(with_lightmap: bool) -> void:
+		lightmapped = with_lightmap
 
-## Prepare all normalized meshes during loading or on first debug opt-in.
+	## The grid with [param intervals] along X and Z. Builds it when it is asked for the first time.
+	func get_grid(intervals: Vector2i) -> PlaneMesh:
+		if not meshes.has(intervals):
+			meshes[intervals] = _build(intervals)
+		return meshes[intervals]
+
+	func _build(intervals: Vector2i) -> PlaneMesh:
+		var mesh := PlaneMesh.new()
+		mesh.size = Vector2.ONE
+		mesh.subdivide_width = intervals.x - 1
+		mesh.subdivide_depth = intervals.y - 1
+		if lightmapped:
+			mesh.uv2_padding = 0.0
+			mesh.add_uv2 = true
+		mesh.get_rid()
+		return mesh
+
+## Build the grids that this field can use, during loading or on first debug opt-in. All pairs of the irregular mode take
+## about 0.2 s and 300 MB of graphics memory, so only that mode builds them.
 func _prepare_grids() -> void:
 	var lightmapped := lightmap_instance.is_valid()
 	if grid_libraries.has(lightmapped):
@@ -103,6 +114,16 @@ func _prepare_grids() -> void:
 	if not grid_library:
 		grid_library = GridLibrary.new(lightmapped)
 		grid_libraries[lightmapped] = weakref(grid_library)
+	if experimental_irregular_lod:
+		for x in GRID_AXES:
+			for z in GRID_AXES:
+				grid_library.get_grid(Vector2i(x, z))
+		return
+	# The sizes of _regular_grid: powers of two, up to the near ring or the whole field in one leaf.
+	var intervals := 1
+	while intervals <= mini(maxi(regular_intervals * 2, 1 << tree_depth), 512):
+		grid_library.get_grid(Vector2i.ONE * intervals)
+		intervals *= 2
 
 #region Regular grids
 
@@ -192,7 +213,7 @@ func _update_adaptive_grids(camera: Camera3D) -> void:
 		var patch := active[rect]
 		var grid := counts[rect]
 		var encoded := -edge_counts[rect]
-		var mesh := grid_library.meshes[grid]
+		var mesh := grid_library.get_grid(grid)
 		if patch.mesh != mesh:
 			patch.mesh = mesh
 		if regular_geomorph and not experimental_irregular_lod and partition[rect] == tree_depth:
