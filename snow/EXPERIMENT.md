@@ -6,7 +6,7 @@ Game code uses the functions declared in `scripts/snow_surface.gd`, which also d
 | --- | --- |
 | `snow_surface.gd` | `SnowSurface`, the contract shared with legacy tiles. |
 | `unified_snow_layout.gd` | Size, atlas reservation, coordinates, lightmap, editor preview. |
-| `unified_snow_weather.gd` | Snowfall and drifts. The shape of the drifts is in `snow_drifts.gd`, which tools can use without a field. |
+| `unified_snow_weather.gd` | Snowfall and drifts. The shape of the drifts, and how they lie on painted snow, is in `snow_drifts.gd`, which tools can use without a field. |
 | `unified_snow_collision.gd` | Queue, workers and physics shapes. |
 | `unified_snow_stamps.gd` | Every edit. |
 | `unified_snow_patches.gd` | Mesh pool, seams, shadows. |

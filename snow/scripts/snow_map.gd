@@ -1,8 +1,10 @@
 @tool
 class_name SnowMap
 extends Resource
-## The painted snow a field starts a match with. It replaces the random wind drifts of that field.
+## The painted snow a field starts a match with.
 ##
+## The weather of each match lies over it: the random wind drifts of that match raise and lower the painted snow, as much as
+## [member weathering] allows. The painted snow is the average that they leave.[br]
 ## Paint it in SnowRoller, the arena builder of Snowballing, or build one from code with [method write_heights].[br]
 ## Heights are metres above the base of the field, from 0 (bare ground) to [constant MAX_HEIGHT_M].
 ## They sit on the corners of a regular grid, row by row, so the first and last ones lie exactly on the border.[br]
@@ -26,6 +28,9 @@ const FILE_SUFFIX := "_snow"
 @export_storage var size := Vector2i.ZERO
 ## The heights as a lossless picture. Use [method read_heights] instead of reading this.
 @export_storage var picture := PackedByteArray()
+## Strength of the wind drifts that each match lays over this snow, from 0 for exactly the painted snow to 1 for drifts as
+## tall as on fields without painted snow.
+@export_storage var weathering := 1.0
 ## Any text that stands for the rest of the map, such as its walls. It becomes part of [method fingerprint], so peers also
 ## notice a map that differs in something other than snow. The snow itself never uses it.
 @export_storage var version := ""

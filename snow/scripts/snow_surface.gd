@@ -47,8 +47,9 @@ static var surface_detail := SurfaceDetail.FINE
 static var reduced_detail := false
 
 @export_category("Start")
-## File of the painted snow, a [SnowMap], that a match starts with instead of random wind drifts. A path rather than a
-## resource, so a missing or damaged file cannot stop the map from loading. Legacy tiles ignore it.
+## File of the painted snow, a [SnowMap], that a match starts with. The random wind drifts of the match lie over it, as
+## strong as [member SnowMap.weathering] says. A path rather than a resource, so a missing or damaged file cannot stop the
+## map from loading. Legacy tiles ignore it.
 @export_file("*.res") var starting_snow := ""
 @export_category("Debug")
 ## Print mesh density and update messages for this surface.

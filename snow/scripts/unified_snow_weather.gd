@@ -28,7 +28,8 @@ func _sample_drifts(noise: FastNoiseLite, compression: float, amplitude: float,
 		pitch: float, strength: float, wavelength: float, waves: float) -> PackedFloat32Array:
 	# Tools also sample fields that are not in the scene yet.
 	var origin := global_position if is_inside_tree() else position
-	return Drifts.sample(noise, origin, metres, spacing, compression, amplitude, pitch, strength, wavelength, waves)
+	var turn := global_basis.get_euler().y if is_inside_tree() else rotation.y
+	return Drifts.sample(noise, origin, metres, spacing, compression, amplitude, pitch, strength, wavelength, waves, turn)
 
 ## Paint compression samples into this field's rectangle of the starting atlas. [param grid] is the number of samples
 ## along X and Z, which may be finer than the collision.

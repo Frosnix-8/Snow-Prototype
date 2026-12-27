@@ -145,27 +145,45 @@ func _find_outlines() -> void:
 func reset_collision_heights(value: float) -> void:
 	_reset_surface(value, PackedFloat32Array())
 
-## Start from the painted snow map, or else from wind drifts. One set of samples drives both the collision and the atlas.
+# ============ MAIN: start a match ============
+
+## Start from the painted snow with the drifts of this match over it, or else from drifts on level snow. One set of samples
+## drives both the collision and the atlas. [param compression] is the level of snow that nobody painted.
 func initialize_drifts(noise: FastNoiseLite, compression: float, amplitude: float, atlas: Image,
 		pitch: float = 5.0, strength: float = 0.0, wavelength: float = 2.8, waves: float = 0.0) -> void:
-	if not starting_snow.is_empty() and _start_from_map(compression, atlas):
+	var map := _open_painted_snow()
+	if map == null:
+		var samples := _sample_drifts(noise, compression, amplitude, pitch, strength, wavelength, waves)
+		_reset_surface(compression, samples)
+		_draw_drifts(atlas, samples)
 		return
-	var samples := _sample_drifts(noise, compression, amplitude, pitch, strength, wavelength, waves)
-	_reset_surface(compression, samples)
-	_draw_drifts(atlas, samples)
+	amplitude *= clampf(map.weathering, 0.0, 1.0)
+	var drifts := PackedFloat32Array()
+	if amplitude > 0.0:
+		drifts = _sample_drifts(noise, 0.0, amplitude, pitch, strength, wavelength, waves)
+	_start_from_map(map, drifts, amplitude, compression, atlas)
 
-## Shape the collision and the atlas after [member starting_snow]. When its file cannot be used, this reports why once
-## and returns false, and the field starts with wind drifts. [param compression] is the level of other snow.
-func _start_from_map(compression: float, atlas: Image) -> bool:
+## The usable file of [member starting_snow], or null without one. Reports once why a file cannot be used. The field then
+## starts like one that nobody painted.
+func _open_painted_snow() -> SnowMap:
+	if starting_snow.is_empty():
+		return null
 	var map := SnowMap.open(starting_snow)
 	var problem := "the file is missing or damaged" if map == null else map.find_problem(metres)
-	if not problem.is_empty():
-		push_warning("The painted snow of %s cannot be used: %s. It starts with normal snow. (%s)" % [name, problem, starting_snow])
-		return false
+	if problem.is_empty():
+		return map
+	push_warning("The painted snow of %s cannot be used: %s. It starts with normal snow. (%s)" % [name, problem, starting_snow])
+	return null
+
+## Shape the collision and the atlas after [param map] with [param drifts] of the given [param amplitude] over it. The
+## drifts have one sample per collision vertex, and the atlas also keeps the finer detail of the map.
+func _start_from_map(map: SnowMap, drifts: PackedFloat32Array, amplitude: float, compression: float, atlas: Image) -> void:
+	var grid := cells + Vector2i.ONE
 	var heights := map.read_heights()
-	_reset_surface(compression, SnowMap.to_compression(SnowMap.resample(heights, map.size, cells + Vector2i.ONE)))
-	_draw_drifts(atlas, SnowMap.to_compression(heights), map.size)
-	return true
+	_reset_surface(compression, Drifts.lay_over(
+			SnowMap.to_compression(SnowMap.resample(heights, map.size, grid)), drifts, amplitude))
+	var fine_drifts := SnowMap.resample(drifts, grid, map.size) if amplitude > 0.0 else drifts
+	_draw_drifts(atlas, Drifts.lay_over(SnowMap.to_compression(heights), fine_drifts, amplitude), map.size)
 
 ## Join prior work before replacing chunk baselines and initial samples.
 func _reset_surface(value: float, samples: PackedFloat32Array) -> void:
