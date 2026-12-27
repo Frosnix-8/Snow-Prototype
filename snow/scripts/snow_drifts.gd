@@ -5,6 +5,9 @@ extends RefCounted
 ## Fields use it when a match starts, and tools that prepare or show snow use it as well. It needs neither a field nor a
 ## scene, so such a tool can run without the rest of the snow system.
 
+## Spreads the rows over all cores.
+const Rows = preload("snow_rows.gd")
+
 ## Compute one normalized compression per collision vertex, row by row, for a field of [param metres] around
 ## [param origin] that has a vertex every [param spacing] metres. The same samples shape the visible snow and the
 ## collision, and depend only on the noise seed and world position, so every peer gets identical drifts.[br]
@@ -15,8 +18,6 @@ extends RefCounted
 static func sample(noise: FastNoiseLite, origin: Vector3, metres: Vector2, spacing: float, compression: float,
 		amplitude: float, pitch: float, strength: float, wavelength: float, waves: float, turn := 0.0) -> PackedFloat32Array:
 	var grid := Vector2i((metres / spacing).round()) + Vector2i.ONE
-	var samples := PackedFloat32Array()
-	samples.resize(grid.x * grid.y)
 	# A positive turn around Y runs against the angles of a plane seen from above.
 	var start := Vector2(origin.x, origin.z) + (-metres * 0.5).rotated(-turn)
 	var along_x := Vector2(spacing, 0.0).rotated(-turn)
@@ -37,31 +38,35 @@ static func sample(noise: FastNoiseLite, origin: Vector3, metres: Vector2, spaci
 	terrain.frequency = 1.0
 	terrain.fractal_type = FastNoiseLite.FRACTAL_NONE
 	var elevation := origin.y
-	for z in grid.y:
-		for x in grid.x:
-			var point := start + along_x * x + along_z * z
-			var detail := noise.get_noise_3d(point.x, elevation, point.y)
-			var u := point.dot(wind)
-			var v := point.dot(crosswind)
-			var bend := terrain.get_noise_3d(u / 9.0, v / 9.0, elevation + 31.7)
-			# Smooth regional offsets change spacing without seams or stretching
-			# the pattern farther from the world origin.
-			var patch := terrain.get_noise_3d(u / 13.0, v / 17.0, elevation + 56.3)
-			var drift := detail
-			if strength > 0.0:
-				# Continuous lobes can join, split and cross any former cell boundary.
-				var broad := terrain.get_noise_3d(u / pitch + bend * 0.32,
-						v / (pitch * 1.27) + detail * 0.13 + patch * 0.12, elevation)
-				var relief := tanh(broad * (1.85 + 0.22 * patch))
-				drift = lerpf(detail, relief, strength * 0.74)
-			if waves > 0.0:
-				# Stretched noise produces wind streaks of varying length and width.
-				var ridge := terrain.get_noise_3d(u / wavelength + bend * 0.65 - patch * 0.15,
-						v / (wavelength * 3.2), elevation + 83.1)
-				ridge *= 1.0 + 0.14 * (1.0 - ridge * ridge)
-				drift = lerpf(drift, ridge, clampf(waves * (1.0 + 0.12 * patch), 0.0, 1.0))
-			samples[z * grid.x + x] = compression - amplitude * clampf(drift, -1.0, 1.0)
-	return samples
+	var width := grid.x
+	return Rows.gather(grid.y, width, func(first: int, end: int) -> PackedFloat32Array:
+		var samples := PackedFloat32Array()
+		samples.resize((end - first) * width)
+		for z in range(first, end):
+			for x in width:
+				var point := start + along_x * x + along_z * z
+				var detail := noise.get_noise_3d(point.x, elevation, point.y)
+				var u := point.dot(wind)
+				var v := point.dot(crosswind)
+				var bend := terrain.get_noise_3d(u / 9.0, v / 9.0, elevation + 31.7)
+				# Smooth regional offsets change spacing without seams or stretching
+				# the pattern farther from the world origin.
+				var patch := terrain.get_noise_3d(u / 13.0, v / 17.0, elevation + 56.3)
+				var drift := detail
+				if strength > 0.0:
+					# Continuous lobes can join, split and cross any former cell boundary.
+					var broad := terrain.get_noise_3d(u / pitch + bend * 0.32,
+							v / (pitch * 1.27) + detail * 0.13 + patch * 0.12, elevation)
+					var relief := tanh(broad * (1.85 + 0.22 * patch))
+					drift = lerpf(detail, relief, strength * 0.74)
+				if waves > 0.0:
+					# Stretched noise produces wind streaks of varying length and width.
+					var ridge := terrain.get_noise_3d(u / wavelength + bend * 0.65 - patch * 0.15,
+							v / (wavelength * 3.2), elevation + 83.1)
+					ridge *= 1.0 + 0.14 * (1.0 - ridge * ridge)
+					drift = lerpf(drift, ridge, clampf(waves * (1.0 + 0.12 * patch), 0.0, 1.0))
+				samples[(z - first) * width + x] = compression - amplitude * clampf(drift, -1.0, 1.0)
+		return samples)
 
 ## Lay wind drifts over painted snow. Both are normalized compressions of the same grid. [param drifts] comes from
 ## [method sample] with an average level of 0 and the same [param amplitude], so it holds only how far the drifts leave the
@@ -72,8 +77,9 @@ static func lay_over(painted: PackedFloat32Array, drifts: PackedFloat32Array, am
 	if amplitude <= 0.0:
 		return painted
 	assert(painted.size() == drifts.size())
-	var result := painted.duplicate()
 	var full_effect := 1.0 / (amplitude * 2.0)
-	for i in result.size():
-		result[i] = maxf(result[i] + drifts[i] * minf((1.0 - result[i]) * full_effect, 1.0), 0.0)
-	return result
+	return Rows.gather(painted.size(), 1, func(first: int, end: int) -> PackedFloat32Array:
+		var result := painted.slice(first, end)
+		for i in result.size():
+			result[i] = maxf(result[i] + drifts[first + i] * minf((1.0 - result[i]) * full_effect, 1.0), 0.0)
+		return result)

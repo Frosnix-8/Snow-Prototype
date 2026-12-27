@@ -12,6 +12,8 @@ extends Resource
 ## Every peer has its own copy of the file, so nothing has to be sent when a match starts. The host only sends
 ## [method fingerprint], which lets a guest with other files notice it before the map loads.
 
+## Spreads long loops over all cores.
+const Rows = preload("snow_rows.gd")
 ## Height of full snow in metres. [constant SnowSurface.SNOW_MAX_HEIGHT] is the same number.
 const MAX_HEIGHT_M := 2.0
 ## Heights between bare ground and full snow. One step is 0.49 mm.
@@ -112,11 +114,13 @@ static func _unpack(file: PackedByteArray, grid: Vector2i) -> PackedFloat32Array
 			or image.get_format() != Image.FORMAT_LA8:
 		return heights
 	var steps := image.get_data()
-	heights.resize(grid.x * grid.y)
 	const STEP_M := MAX_HEIGHT_M / STEPS
-	for i in heights.size():
-		heights[i] = minf(steps.decode_u16(i * 2) * STEP_M, MAX_HEIGHT_M)
-	return heights
+	return Rows.gather(grid.x * grid.y, 1, func(first: int, end: int) -> PackedFloat32Array:
+		var part := PackedFloat32Array()
+		part.resize(end - first)
+		for i in part.size():
+			part[i] = minf(steps.decode_u16((first + i) * 2) * STEP_M, MAX_HEIGHT_M)
+		return part)
 
 ## Pack a [param grid] of metres into a lossless picture.
 static func _pack(heights: PackedFloat32Array, grid: Vector2i) -> PackedByteArray:
@@ -133,26 +137,29 @@ static func _pack(heights: PackedFloat32Array, grid: Vector2i) -> PackedByteArra
 static func resample(heights: PackedFloat32Array, grid: Vector2i, wanted: Vector2i) -> PackedFloat32Array:
 	if grid == wanted:
 		return heights
-	var result := PackedFloat32Array()
-	result.resize(wanted.x * wanted.y)
 	var ratio := Vector2(grid - Vector2i.ONE) / Vector2((wanted - Vector2i.ONE).max(Vector2i.ONE))
-	for z in wanted.y:
-		var row := minf(z * ratio.y, grid.y - 1)
-		var top := int(row) * grid.x
-		var bottom := mini(int(row) + 1, grid.y - 1) * grid.x
-		var down := row - int(row)
-		for x in wanted.x:
-			var column := minf(x * ratio.x, grid.x - 1)
-			var left := int(column)
-			var right := mini(left + 1, grid.x - 1)
-			var across := column - left
-			result[z * wanted.x + x] = lerpf(lerpf(heights[top + left], heights[top + right], across),
-					lerpf(heights[bottom + left], heights[bottom + right], across), down)
-	return result
+	var width := wanted.x
+	return Rows.gather(wanted.y, width, func(first: int, end: int) -> PackedFloat32Array:
+		var result := PackedFloat32Array()
+		result.resize((end - first) * width)
+		for z in range(first, end):
+			var row := minf(z * ratio.y, grid.y - 1)
+			var top := int(row) * grid.x
+			var bottom := mini(int(row) + 1, grid.y - 1) * grid.x
+			var down := row - int(row)
+			for x in width:
+				var column := minf(x * ratio.x, grid.x - 1)
+				var left := int(column)
+				var right := mini(left + 1, grid.x - 1)
+				var across := column - left
+				result[(z - first) * width + x] = lerpf(lerpf(heights[top + left], heights[top + right], across),
+						lerpf(heights[bottom + left], heights[bottom + right], across), down)
+		return result)
 
 ## The heights as compression, from 0 (full snow) to 1 (bare ground).
 static func to_compression(heights: PackedFloat32Array) -> PackedFloat32Array:
-	var result := heights.duplicate()
-	for i in result.size():
-		result[i] = 1.0 - result[i] / MAX_HEIGHT_M
-	return result
+	return Rows.gather(heights.size(), 1, func(first: int, end: int) -> PackedFloat32Array:
+		var result := heights.slice(first, end)
+		for i in result.size():
+			result[i] = 1.0 - result[i] / MAX_HEIGHT_M
+		return result)
