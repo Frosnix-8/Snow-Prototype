@@ -17,7 +17,7 @@ Run `snow/scenes/snow_experiment.tscn` with F6 in Snowballing using Forward+. Ar
 
 ## Physical snow
 
-`snow/physical_snow` (off by default, read at startup) decides whether snow moves after an edit. Off gives the previous behavior. All tuning values are in `scripts/snow_physics.gd`, shared by the atlas and the collision.
+`snow/physical_snow` (read at startup) decides whether snow moves after an edit. Off gives the previous behavior. The addon leaves it off, and Snowballing turns it on in its `project.godot`. All tuning values are in `scripts/snow_physics.gd`, shared by the atlas and the collision.
 
 1. An edit presses the snow, as before.
 2. A share of the removed snow piles up in a rim around the edit. The rest is packed for good, so every edit that digs still loses volume. The rim takes `RIM_WIDTH` of the edit's radius and stays between `RIM_MIN_WIDTH` and `RIM_MAX_WIDTH`.
