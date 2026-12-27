@@ -62,9 +62,11 @@ static var reduced_detail := false
 ## Physics ticks between two batches of collision edits.
 @export var collision_update_ratio := 4
 @export_category("Transform")
-## Rise in metres per metre along local X.
+## Rise in metres per metre along local X. The field stays upright: its ground slopes, while depths still count straight
+## up and nothing moves as seen from above. 0 is level ground. Experimental on unified fields, whose snow then has half as
+## many lines. Set it before the field enters the scene.
 @export var x_axis_shear := 0.0
-## Rise in metres per metre along local Z.
+## Rise in metres per metre along local Z. See [member x_axis_shear].
 @export var z_axis_shear := 0.0
 
 ## Editor preview and, on legacy tiles, the rendered mesh.
@@ -156,6 +158,25 @@ func show_fresh_coat(_strength: float) -> void:
 
 ## Convert a world position to 0–1 coordinates across this surface.
 @abstract func world_to_surface_uv(world_position: Vector3) -> Vector2
+
+## Whether the ground of this surface slopes.
+func is_sloped() -> bool:
+	return x_axis_shear != 0.0 or z_axis_shear != 0.0
+
+## Height in metres of the sloped ground above the surface origin at a local place. 0 everywhere on level ground.
+func ground_rise(x: float, z: float) -> float:
+	return x_axis_shear * x + z_axis_shear * z
+
+## Convert a world position to the coordinates of the snow: X and Z are local to the surface, and Y is the height in
+## metres above its ground, which may slope. Use this instead of [method Node3D.to_local] wherever a height matters.
+func to_snow(world_position: Vector3) -> Vector3:
+	var place := to_local(world_position)
+	place.y -= ground_rise(place.x, place.z)
+	return place
+
+## The reverse of [method to_snow].
+func from_snow(place: Vector3) -> Vector3:
+	return to_global(Vector3(place.x, place.y + ground_rise(place.x, place.z), place.z))
 
 ## Convert 0–1 surface coordinates to coordinates in the shared snow atlas.
 @abstract func local_to_atlas_uv(local_uv: Vector2) -> Vector2

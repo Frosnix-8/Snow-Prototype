@@ -129,11 +129,16 @@ func _prepare_grids() -> void:
 
 ## Take over the surface chosen in the graphics menu. Returns whether anything changed since the last call.
 ## Reduced detail halves the intervals everywhere and always has the near ring, which then matches the spacing of SMOOTH.
+## Sloped fields have half the intervals and never the near ring. At the foot of a slope the snow fills the picture, and
+## the full grid would cost twice as much there.
 func _read_surface_settings() -> bool:
 	var smooth := surface_detail != SurfaceDetail.CLASSIC
 	var reduced := smooth and reduced_detail
 	var near := smooth and (reduced or surface_detail == SurfaceDetail.FINE)
 	var intervals := maxi(regular_intervals / 2, 16) if reduced else regular_intervals
+	if is_sloped():
+		near = false
+		intervals = maxi(regular_intervals / 2, 16)
 	if smooth == smooth_surface and near == fine_near_grid and intervals == leaf_intervals and reduced == reduced_averages:
 		return false
 	smooth_surface = smooth
@@ -312,8 +317,8 @@ func _adaptive_grid_counts(camera: Camera3D, rect: Rect2, level: int, old: Vecto
 	var hi := lo + size
 	var height := SNOW_MAX_HEIGHT * 0.5
 	var poly := PackedVector3Array([
-		to_global(Vector3(lo.x, height, lo.y)), to_global(Vector3(hi.x, height, lo.y)),
-		to_global(Vector3(hi.x, height, hi.y)), to_global(Vector3(lo.x, height, hi.y))
+		from_snow(Vector3(lo.x, height, lo.y)), from_snow(Vector3(hi.x, height, lo.y)),
+		from_snow(Vector3(hi.x, height, hi.y)), from_snow(Vector3(lo.x, height, hi.y))
 	])
 	var minimum := 1 << (tree_depth - level)
 	for plane in adaptive_frustum:
@@ -387,7 +392,7 @@ func _patch_density(lo: Vector2, hi: Vector2, height: float) -> float:
 	var eye := adaptive_camera_transform.origin
 	var local_eye := to_local(eye)
 	var nearest := Vector3(clampf(local_eye.x, lo.x, hi.x), height, clampf(local_eye.z, lo.y, hi.y))
-	var distance := eye.distance_to(to_global(nearest))
+	var distance := eye.distance_to(from_snow(nearest))
 	var t := clampf((distance - start) / (end - start), 0.0, 1.0)
 	var weight := t * end / lerpf(maxf(start, 1.0), end, t)
 	return lerpf(adaptive_vertices_per_pixel, minf(adaptive_minimum_density, adaptive_vertices_per_pixel), weight)

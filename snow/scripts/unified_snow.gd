@@ -228,7 +228,7 @@ func _update_tree() -> void:
 	if grazing_density_curve:
 		_update_grazing_pitch(camera, adaptive, density_changed)
 	_refresh_segments()
-	var target := to_local(camera.global_position) if camera else Vector3.ZERO
+	var target := to_snow(camera.global_position) if camera else Vector3.ZERO
 	var previous_lod := root_lod
 	if adaptive:
 		_prepare_adaptive_root(density_changed)
@@ -343,7 +343,7 @@ func _collect_leaves(rect: Rect2, level: int) -> void:
 ## This first experiment uses a spacing-based estimate rather than a live atlas error bound.
 func _exceeds_screen_error(rect: Rect2, center: Vector2, size: Vector2) -> bool:
 	var closest := Vector2(focus.x, focus.z).clamp(center - size * 0.5, center + size * 0.5)
-	var base := to_global(Vector3(closest.x, SNOW_MAX_HEIGHT * 0.5, closest.y))
+	var base := from_snow(Vector3(closest.x, SNOW_MAX_HEIGHT * 0.5, closest.y))
 	# Keep distance refinement around the near plane and just behind the camera.
 	if lod_camera.is_position_behind(base):
 		return true

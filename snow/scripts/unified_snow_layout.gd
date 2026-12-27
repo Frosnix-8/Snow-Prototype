@@ -113,6 +113,10 @@ func world_to_surface_uv(world_position: Vector3) -> Vector2:
 	var point := to_local(world_position)
 	return Vector2(point.x, point.z) / metres + Vector2.ONE * 0.5
 
+## Transform that lays a level mesh of this field onto its sloping ground.
+func ground_shear() -> Transform3D:
+	return Transform3D(Vector3(1.0, x_axis_shear, 0.0), Vector3.UP, Vector3(0.0, z_axis_shear, 1.0), Vector3.ZERO)
+
 ## Convert body UV to normalized texture coordinates.
 func local_to_atlas_uv(local_uv: Vector2) -> Vector2:
 	return region.position + local_uv * region.size
@@ -208,6 +212,7 @@ func _update_editor_mesh() -> void:
 		Vector3(-size.x * 0.5, lightmap_height, -size.y * 0.5),
 		Vector3(size.x, 0, size.y)
 	)
+	snow_mesh.transform = ground_shear()
 	snow_mesh.set_instance_shader_parameter("preview_compression", 1.0 - lightmap_height / SNOW_MAX_HEIGHT)
 	snow_mesh.set_instance_shader_parameter("detail_repeats", size / TILE_SIZE)
 

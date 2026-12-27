@@ -94,6 +94,7 @@ func _build_patches() -> void:
 ## Bind depth-specific resources once, normally while loading the field.
 func _make_patch(level: int) -> MeshInstance3D:
 	var patch := MeshInstance3D.new()
+	patch.transform = ground_shear()
 	patch.hide()
 	patch.mesh = planes[level]
 	patch.material_override = material
