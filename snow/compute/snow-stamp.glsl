@@ -21,6 +21,8 @@ struct Stamp {
 	ivec2 pixel_start;
 	float metres; // radius in metres, zero without physical snow
 	float displaced; // share of the removed snow that snow-rim.glsl piles up outside
+	float lift; // raises the floor of a stamp that presses, as a share of the full height
+	float unused;
 };
 
 layout(binding = 1, std430) restrict readonly buffer StampBuffer {
@@ -57,6 +59,7 @@ void main() {
 		float weight = smoothstep(0.0, 1.0, 1.0 - sqrt(dist_sq));
 		float value = clamp(s.value * weight, 0.0, 1.0);
 		if (s.operation == OP_MAX_COMPRESS) {
+			value = min(value - s.lift, 1.0);
 			// Snow already lying on the stamp's floor belongs to it unless another stamp just pressed it.
 			if (value > result || (value > result - 0.0005 && removed == 0.0)) owner = uint(words[i]);
 			removed += max(value - result, 0.0);

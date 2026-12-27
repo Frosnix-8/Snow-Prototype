@@ -22,6 +22,8 @@ struct Stamp {
 	ivec2 pixel_start;
 	float metres;
 	float displaced;
+	float lift;
+	float unused;
 };
 
 // Stamps of this frame in the order they were requested.

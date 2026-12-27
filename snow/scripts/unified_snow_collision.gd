@@ -218,8 +218,9 @@ func _reset_surface(value: float, samples: PackedFloat32Array) -> void:
 
 ## Queue one circular edit in 0–1 field coordinates, matching the profile of the atlas stamp.
 ## [param displaced] is the share of the removed snow that piles up around the stamp, for physical snow.
+## [param lift] raises the floor of the stamp, as a share of the full height.
 ## Returns the touched sample bounds. A negative size means nothing was queued.
-func queue_collision_stamp(local_uv: Vector2, diameter: float, depth: float, add := false, displaced := 0.0) -> Rect2i:
+func queue_collision_stamp(local_uv: Vector2, diameter: float, depth: float, add := false, displaced := 0.0, lift := 0.0) -> Rect2i:
 	var empty := Rect2i(0, 0, -1, -1)
 	if allocation_failed or no_collision or diameter <= 0 or depth <= 0:
 		return empty
@@ -234,7 +235,7 @@ func queue_collision_stamp(local_uv: Vector2, diameter: float, depth: float, add
 	var bounds := Rect2i(first, last - first)
 	# The sign of the last component tells the worker whether to add or compress.
 	var stamp := Vector4(center.x, center.y, reach, -depth if add else depth)
-	queued_edits.append({&"stamp": stamp, &"bounds": bounds, &"displaced": displaced})
+	queued_edits.append({&"stamp": stamp, &"bounds": bounds, &"displaced": displaced, &"lift": lift})
 	return bounds
 
 ## Queue the snowfall collected so far, keeping it in order with the stamps around it.
@@ -274,6 +275,7 @@ func _start_chunk_workers() -> void:
 			snowfall += operation.w
 			for active_chunk in batch.work:
 				active_chunk.events.append(operation)
+				active_chunk.lifts.append(0.0)
 			continue
 		var bounds: Rect2i = edit.bounds
 		var first := _first_chunk(bounds)
@@ -288,6 +290,7 @@ func _start_chunk_workers() -> void:
 					inputs[key] = copy
 					batch.work.append(copy)
 				inputs[key].events.append(operation)
+				inputs[key].lifts.append(edit.lift)
 	if snowfall > 0.0:
 		for key in chunks:
 			if not inputs.has(key) and chunks[key].refillable:
@@ -348,10 +351,12 @@ func _start_cluster_workers() -> void:
 			for cluster in batch.clusters:
 				cluster.events.append(operation)
 				cluster.shares.append(0.0)
+				cluster.lifts.append(0.0)
 		else:
 			var cluster := clusters[_find_root(stamp_chunks[i], parents)]
 			cluster.events.append(operation)
 			cluster.shares.append(queued_edits[i].displaced)
+			cluster.lifts.append(queued_edits[i].lift)
 	if snowfall > 0.0:
 		for key in chunks:
 			if not parents.has(key) and chunks[key].refillable:

@@ -59,6 +59,12 @@ func _checks() -> void:
 	_check(kept.x > 0.2 and kept.x < 0.5, "Collision keeps %.2f of the displaced snow" % kept.x)
 	_check(kept.y > 0.2 and kept.y < 0.5, "Atlas keeps %.2f of the displaced snow" % kept.y)
 
+	# A crater that comes after a pile has grown leaves as much of it as would have fallen on its floor.
+	for raised: float in [0.3, -0.1]:
+		await _run(func() -> void: field.dig_crater(Vector3(3, 0.3, 3), 5.0, 0.1, true, raised))
+		_compare("crater raised by %.1f m" % raised)
+		_check(absf(_ground(Vector2(3, 3)) - 0.1 - raised) < 0.03, "The floor lies %.2f m high" % _ground(Vector2(3, 3)))
+
 	# A footprint is about as large as one collision cell. Only the atlas shows its rim well.
 	await _run(func() -> void: field.compress_by_depth(Vector3(-5, 0, 2), 0.8, 0.7))
 	_compare("footprint")

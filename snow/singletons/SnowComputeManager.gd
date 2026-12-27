@@ -101,7 +101,7 @@ const EXACT := 1 << 16
 var tile_life: Dictionary[int, int] = {}
 ## Keys of the tiles that the current smoothing and mip passes work on.
 var tile_buffer: RID
-## Packed stamps of the current frame, 48 bytes each. See [method _pack_stamps].
+## Packed stamps of the current frame. See [method _pack_stamps].
 var stamp_buffer: RID
 ## Which stamps touch which tile. Three words per tile (key, first index, count), then the indices.
 var bin_buffer: RID
@@ -785,8 +785,9 @@ func request_stamp(atlas_uv: Vector2, radius_uv: float, value: float, operation:
 ## Queue one normalized stamp clipped to an exclusive pixel rectangle.[br]
 ## [param metres] is the radius on the ground. Leave it at zero to press without physical snow.
 ## [param displaced] is the share of the removed snow that piles up around the stamp.
+## [param lift] raises the floor of a stamp that presses, as a share of the full height.
 func request_region_stamp(uv: Vector2, radii: Vector2, value: float, operation: int, bounds: Rect2i,
-		metres := 0.0, displaced := 0.0) -> void:
+		metres := 0.0, displaced := 0.0, lift := 0.0) -> void:
 	if radii.x <= 0 or radii.y <= 0 or value <= 0:
 		return
 	bounds = bounds.intersection(Rect2i(Vector2i.ZERO, Vector2i.ONE * atlas_resolution))
@@ -797,13 +798,18 @@ func request_region_stamp(uv: Vector2, radii: Vector2, value: float, operation: 
 		displaced = 0.0
 	_stamps_mutex.lock()
 	pending_stamps.append({&"uv": uv, &"radii": radii, &"value": value, &"operation": operation,
-			&"bounds": bounds, &"metres": metres, &"displaced": displaced if operation == OP_MAX_COMPRESS else 0.0})
+			&"bounds": bounds, &"metres": metres, &"displaced": displaced if operation == OP_MAX_COMPRESS else 0.0,
+			&"lift": lift})
 	_stamps_mutex.unlock()
 
-## 48-byte std430 record with both reservation bounds, strength, operation, radius in metres and displaced share.
+## Bytes of one stamp in the format of snow-stamp.glsl and snow-rim.glsl.
+const STAMP_BYTES := 56
+
+## std430 record with both reservation bounds, strength, operation, radius in metres, displaced share and lift. Its size
+## is a multiple of eight, so four bytes at the end stay unused.
 func _pack_stamps(stamps: Array[Dictionary]) -> PackedByteArray:
 	var bytes := PackedByteArray()
-	bytes.resize(stamps.size() * 48)
+	bytes.resize(stamps.size() * STAMP_BYTES)
 	var offset := 0
 	for stamp in stamps:
 		var uv: Vector2 = stamp[&"uv"]
@@ -821,7 +827,8 @@ func _pack_stamps(stamps: Array[Dictionary]) -> PackedByteArray:
 		bytes.encode_s32(offset + 36, bounds.position.y)
 		bytes.encode_float(offset + 40, stamp[&"metres"])
 		bytes.encode_float(offset + 44, stamp[&"displaced"])
-		offset += 48
+		bytes.encode_float(offset + 48, stamp[&"lift"])
+		offset += STAMP_BYTES
 	return bytes
 
 ## Release resources in dependency order, including optional noise bindings.
