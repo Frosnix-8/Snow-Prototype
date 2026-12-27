@@ -41,7 +41,7 @@ func stamp_trail(world_position: Vector3, contact_height := NO_CONTACT_HEIGHT, v
 ## Stamps from another peer must pass [method SnowSurfaceManager.is_remote_stamp_plausible] first.
 @rpc("any_peer", "call_local", "reliable")
 func compress_to_height(world_position: Vector3, height: float, diameter: float, mode := StampMode.BOTH,
-		displaced := Physics.DISPLACED_SHARE) -> void:
+		displaced := Physics.SNOW_SHARE) -> void:
 	if multiplayer.get_remote_sender_id() != 0 and not SnowSurfaceManager.is_remote_stamp_plausible(world_position, height, diameter):
 		return
 	_compress_to_height(world_position, height, diameter, mode, 1.0, displaced)
@@ -52,16 +52,14 @@ func compress_to_height(world_position: Vector3, height: float, diameter: float,
 func dig_path(world_position: Vector3, height: float, diameter: float) -> void:
 	if multiplayer.get_remote_sender_id() != 0 and not SnowSurfaceManager.is_remote_stamp_plausible(world_position, height, diameter):
 		return
-	_compress_to_height(world_position, height, diameter, StampMode.BOTH, 1.0, Physics.DISPLACED_SHARE, 0.0, true)
+	_compress_to_height(world_position, height, diameter, StampMode.BOTH, 1.0, Physics.SNOW_SHARE, 0.0, true)
 
 ## Press snow down to a normalized depth. The visible snow and the collision receive the same stamp.
 ## [param displaced] is the share of the removed snow that piles up around it. [param lift] raises the floor of the stamp
 ## by a normalized height, see [method dig_crater]. [param waits] is for paths, see [method dig_path].
 func compress_by_depth(world_position: Vector3, depth: float, diameter: float, mode := StampMode.BOTH,
-		displaced := Physics.DISPLACED_SHARE, lift := 0.0, waits := false) -> void:
-	# This can come from another peer. NaN fails the comparison and counts as nothing.
-	displaced = minf(displaced, Physics.MAX_SHARE) if displaced > 0.0 else 0.0
-	_spread_stamp(world_position, diameter, depth, mode, false, displaced, lift, waits)
+		displaced := Physics.SNOW_SHARE, lift := 0.0, waits := false) -> void:
+	_spread_stamp(world_position, diameter, depth, mode, false, Physics.usable_share(displaced), lift, waits)
 
 ## Blast a crater. A normalized depth is measured down from [param world_position] and also caps the compression.
 ## Each peer digs its own copy of the crater, so this never applies the limits meant for stamps sent by others.
@@ -69,9 +67,9 @@ func compress_by_depth(world_position: Vector3, depth: float, diameter: float, m
 func dig_crater(world_position: Vector3, diameter: float, depth: float, depth_is_height := false, raised := 0.0) -> void:
 	var lift := raised / SNOW_MAX_HEIGHT
 	if depth_is_height:
-		_compress_to_height(world_position, depth, diameter, StampMode.BOTH, 1.0, Physics.CRATER_SHARE, lift)
+		_compress_to_height(world_position, depth, diameter, StampMode.BOTH, 1.0, Physics.current.crater_share, lift)
 	elif depth > 0.0:
-		_compress_to_height(world_position, world_position.y - depth * SNOW_MAX_HEIGHT, diameter, StampMode.BOTH, minf(depth, 1.0), Physics.CRATER_SHARE, lift)
+		_compress_to_height(world_position, world_position.y - depth * SNOW_MAX_HEIGHT, diameter, StampMode.BOTH, minf(depth, 1.0), Physics.current.crater_share, lift)
 
 ## Raise the snow for one physics tick, on the atlas and in the collision.
 func add_snow(world_position: Vector3, diameter: float, rate := 0.005, visual_only := false) -> void:
@@ -150,7 +148,7 @@ func _stamp_contact(world_position: Vector3, contact_height: float, clearance: f
 
 ## Turn a world-space height into a depth below full snow, then stamp it. Heights above the snow do nothing.
 func _compress_to_height(world_position: Vector3, height: float, diameter: float, mode := StampMode.BOTH, max_depth := 1.0,
-		displaced := Physics.DISPLACED_SHARE, lift := 0.0, waits := false) -> void:
+		displaced := Physics.SNOW_SHARE, lift := 0.0, waits := false) -> void:
 	var local_height := to_snow(Vector3(world_position.x, height, world_position.z)).y
 	var depth := clampf(1.0 - local_height / SNOW_MAX_HEIGHT, 0.0, max_depth)
 	if depth > 0.0:

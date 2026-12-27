@@ -719,14 +719,15 @@ func _settle_snow(delta: float) -> void:
 					_storage(3, scratch_buffer), _storage(4, field_buffer), _storage(5, motion_buffer), _storage(6, steep_buffer)], settle_shader, 0)
 		rd.buffer_update(settle_buffer, 0, entries.size() * 4, entries.to_byte_array())
 		_upload_table(keys)
+		var values := Physics.current
 		var stride := PHYSICS_STRIDES[settle_step % PHYSICS_STRIDES.size()]
 		var list := rd.compute_list_begin()
 		rd.compute_list_bind_compute_pipeline(list, settle_pipeline)
 		rd.compute_list_bind_uniform_set(list, settle_set, 0)
 		for mode: int in [2, 0, 1]:
 			var params := PackedFloat32Array([snowfall_offset, stride, mode, SnowSurface.SNOW_MAX_HEIGHT,
-					Physics.STABLE_SLOPE, Physics.NARROW_SLOPE, Physics.NARROW_START, Physics.NARROW_FULL,
-					Physics.NARROW_REACH, Physics.FLOW, Physics.SLIDE_KEEP, settle_step]).to_byte_array()
+					values.stable_slope, values.narrow_slope, values.narrow_start, values.narrow_full,
+					Physics.NARROW_REACH, values.flow, values.slide_keep, settle_step]).to_byte_array()
 			rd.compute_list_set_push_constant(list, params, params.size())
 			rd.compute_list_dispatch(list, 8, 8, keys.size())
 			if mode != 1:
@@ -783,7 +784,7 @@ func _apply_pending_stamps(stamps: Array[Dictionary]) -> void:
 		var pixels_per_metre := radius / metres if metres > 0.0 else Vector2.ZERO
 		if stamp.displaced > 0.0:
 			# The rim lies outside the stamp.
-			radius += Physics.rim_width(metres) * pixels_per_metre
+			radius += Physics.current.rim_width_around(metres) * pixels_per_metre
 			rims = true
 		var lo := Vector2i((center - radius).floor()).max(bounds.position)
 		var hi := Vector2i((center + radius).ceil()).min(bounds.end - Vector2i.ONE)
@@ -829,8 +830,9 @@ func _apply_pending_stamps(stamps: Array[Dictionary]) -> void:
 			rd.compute_list_add_barrier(list)
 			rd.compute_list_bind_compute_pipeline(list, rim_pipeline)
 			rd.compute_list_bind_uniform_set(list, rim_set, 0)
-			var params := PackedFloat32Array([snowfall_offset, Physics.RIM_WIDTH, Physics.RIM_MIN_WIDTH, RIM_ROUGHNESS,
-					Physics.RIM_MAX_WIDTH, 0.0, 0.0, 0.0])
+			var values := Physics.current
+			var params := PackedFloat32Array([snowfall_offset, values.rim_width, values.rim_min_width, RIM_ROUGHNESS,
+					values.rim_max_width, 0.0, 0.0, 0.0])
 			rd.compute_list_set_push_constant(list, params.to_byte_array(), 32)
 			rd.compute_list_dispatch(list, 8, 8, bins.size())
 		rd.compute_list_end()

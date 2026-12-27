@@ -2,7 +2,7 @@ extends Node3D
 ## Checks physical snow: rims, collapsing walls, loss of volume, borders and the match between atlas and collision.
 ##
 ## Needs a rendering device. Add [code]-- part=checks[/code], [code]paths[/code], [code]sources[/code],
-## [code]cost[/code] or [code]pictures[/code] to run one part. Checks and sources can run side by side, but then their times mean nothing.
+## [code]cost[/code], [code]values[/code] or [code]pictures[/code] to run one part. Checks and sources can run side by side, but then their times mean nothing.
 ## [code]out=/some/folder[/code] is where the pictures go. Without it there are none.
 
 const FIELD := preload("../scenes/unified_snow.tscn")
@@ -28,7 +28,7 @@ func _ready() -> void:
 	field.set_physics_process(false)
 	await get_tree().process_frame
 	var part := _argument("part")
-	var parts: Dictionary[String, Callable] = {"checks": _checks, "paths": _paths, "sources": _sources, "cost": _measure, "pictures": _pictures}
+	var parts: Dictionary[String, Callable] = {"checks": _checks, "paths": _paths, "sources": _sources, "cost": _measure, "values": _values, "pictures": _pictures}
 	for title in parts:
 		if part.is_empty() or part == title:
 			await parts[title].call()
@@ -158,11 +158,14 @@ func _checks() -> void:
 			_check(field.published_heights == reference, "Workers match the main thread")
 		else:
 			reference = field.published_heights
+			# Compare the fingerprints before and after a change that should leave the snow alone. They depend on the machine.
+			print("PHYSICAL fingerprint of the collision ", hash(reference))
 	for physical: bool in [false, true]:
 		field.physical = physical
 		gpu.physical = physical
 		await _run(_fight)
 		_compare("fight" if physical else "plain fight")
+		print("PHYSICAL fingerprint of the atlas ", hash(atlas))
 	print("PHYSICAL slowest batch ms ", slowest)
 
 ## Pieces of a tunnel that arrive in other groups must leave the same snow behind. The game digs with
@@ -487,6 +490,122 @@ func _sources() -> void:
 			_check(after < before, "%s removes snow" % source[0])
 			_check(maxf(high.x, high.y) < (1.6 if deep else 1.0) + 0.6, "%s leaves no towers" % source[0])
 		_compare(source[0])
+
+#region other values
+# ============ MAIN: every set of values keeps the rules ============
+
+## Walls of the course: the middle of each, by the distance between the stamps on both sides of it. They run along Z.
+const WALLS: Dictionary[float, Vector2] = {0.3: Vector2(-10, -9), 1.0: Vector2(-3, -9), 2.0: Vector2(-8, -1), 5.0: Vector2(6, -3)}
+const CRATER := Vector2(-6, 8)
+## The trail runs along X from here.
+const TRAIL := Vector2(1, 8)
+
+## Whatever the values, volume never grows, the snow comes to rest, and picture and collision agree. A swap back to null
+## gives exactly the snow from before.
+func _values() -> void:
+	field.physical = true
+	gpu.physical = true
+	field.use_thread = false
+	var before := await _try_values("before", null)
+	var sets := _value_sets()
+	for title in sets:
+		await _try_values(title, sets[title])
+	var after := await _try_values("after", null)
+	_check(before.heights == after.heights, "Normal snow is the same after a swap")
+	SnowSurfaceManager.set_physics_values()
+
+## Sets to try, by name: far from normal snow in each direction. Games can override this with their own. Piles that are
+## high, narrow and steep at once are drawn smoother than the coarser collision, and then the comparison fails.
+func _value_sets() -> Dictionary[String, SnowPhysicsValues]:
+	var loose := SnowPhysicsValues.new()
+	loose.stable_slope = 0.6
+	loose.narrow_slope = 0.3
+	loose.narrow_start = 0.1
+	loose.narrow_full = 0.3
+	loose.slide_keep = 1.0
+	var firm := SnowPhysicsValues.new()
+	firm.displaced_share = 0.55
+	firm.crater_share = 0.4
+	firm.rim_width = 0.7
+	firm.stable_slope = 2.0
+	firm.narrow_slope = 1.0
+	firm.narrow_start = 0.5
+	firm.narrow_full = 1.0
+	var brittle := SnowPhysicsValues.new()
+	brittle.displaced_share = 0.1
+	brittle.narrow_start = 0.05
+	brittle.narrow_full = 0.2
+	brittle.slide_keep = 0.0
+	return {"loose": loose, "firm": firm, "brittle": brittle}
+
+## Run the course with one set of values and check the rules. Returns what the snow looks like afterwards: heights of the
+## walls [code]tops[/code] and of the snow at their feet [code]feet[/code] in metres, by the gap of [constant WALLS], the
+## highest [code]rim[/code] around the crater, the change of the [code]volume[/code] in cubic metres, the milliseconds of
+## all batches [code]ms[/code] and of the slowest one [code]worst[/code], and the collision [code]heights[/code].
+func _try_values(title: String, values: SnowPhysicsValues) -> Dictionary:
+	SnowSurfaceManager.set_physics_values(values)
+	_reset()
+	var full := _volume_ground()
+	_course()
+	var last := full
+	var grown := 0.0
+	var spent := 0.0
+	var worst := 0.0
+	var rest := 0
+	var frame := 0
+	while frame < 600 and (frame < 5 or not field.loose_cells.is_empty() or not field.waiting_cells.is_empty()
+			or not gpu.settling.is_empty() or not gpu.waiting_tiles.is_empty()):
+		field.path_pause += 1.0 / 60.0
+		var start := Time.get_ticks_usec()
+		if not field.queued_edits.is_empty() or not field.loose_cells.is_empty() or not field.waiting_cells.is_empty():
+			field._start_chunk_workers()
+			var took := (Time.get_ticks_usec() - start) / 1000.0
+			spent += took
+			worst = maxf(worst, took)
+			rest = frame
+			field.publish_collision_now()
+			var now := _volume_ground()
+			grown = maxf(grown, now - last)
+			last = now
+		gpu._process(1.0 / 60.0)
+		if frame % 10 == 0:
+			await get_tree().process_frame
+		frame += 1
+	_check(frame < 600, "The snow comes to rest with the values " + title)
+	field.publish_collision_now()
+	while not gpu.tile_life.is_empty() or gpu.settle_frames_left > 0:
+		gpu._process(1.0 / 60.0)
+		await get_tree().process_frame
+	atlas = gpu.rd.texture_get_data(gpu.displayed_atlas_texture, 0)
+	# Sums of half a million floats differ in the last digits.
+	_check(grown < 0.01, "Sliding adds no volume with the values %s, %.4f m3" % [title, grown])
+	var drawn := _volume(Vector2.ZERO, 16.0)
+	_check(drawn.y < 32.0 * 32.0 and drawn.x < 33.0 * 33.0, "The atlas gains no volume with the values " + title)
+	_compare("values " + title)
+	var result := {"tops": {}, "feet": {}, "drawn_tops": {}, "rim": 0.0, "volume": last - full, "ms": spent, "worst": worst, "heights": field.published_heights.duplicate()}
+	for gap in WALLS:
+		result.tops[gap] = _ground(WALLS[gap])
+		result.drawn_tops[gap] = _drawn(WALLS[gap])
+		result.feet[gap] = _ground(WALLS[gap] + Vector2(gap * 0.5 + 0.6, 0))
+	for i in 60:
+		result.rim = maxf(result.rim, _ground(CRATER + Vector2(0, i * 0.1)))
+	print("VALUES %-8s tops %s, drawn %s, feet %s, rim %.2f m, volume %.1f m3 | batches %.0f ms, worst %.1f ms, collision rests after frame %d, atlas after %d" % [title,
+			_metres(result.tops), _metres(result.drawn_tops), _metres(result.feet), result.rim, result.volume, spent, worst, rest, frame])
+	return result
+
+## Walls of several widths, a crater and a walked trail, all at once.
+func _course() -> void:
+	for gap in WALLS:
+		for side: float in [-1.0, 1.0]:
+			for z in 9:
+				field.compress_by_depth(Vector3(WALLS[gap].x + side * (gap * 0.5 + 0.6), 0, WALLS[gap].y + (z - 4) * 0.5), 1.0, 2.4)
+	field.dig_crater(Vector3(CRATER.x, 1, CRATER.y), 5.0, 1.0)
+	for i in 40:
+		field.compress_by_depth(Vector3(TRAIL.x + i * 0.25, 0, TRAIL.y), 0.85, 1.7)
+
+func _metres(by_gap: Dictionary) -> String:
+	return "/".join(by_gap.values().map(func(height: float) -> String: return "%.2f" % height))
+#endregion
 
 ## Total collision volume of the field.
 func _volume_ground() -> float:

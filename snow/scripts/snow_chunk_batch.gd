@@ -208,6 +208,8 @@ class Cluster:
 	var grid: Vector2i
 	var cells_per_metre: float
 	var ceiling: float
+	## Values of the snow when this batch started. A swap on the main thread replaces them and never changes these.
+	var values: SnowPhysicsValues
 
 	## Part of the field held in [member heights]. Cells of other chunks and pinned borders are NAN.
 	var window: Rect2i
@@ -350,8 +352,8 @@ class Cluster:
 	## smooth bowl of a large crater costs nothing to settle.
 	func _loosen(area: Rect2i) -> void:
 		var width := window.size.x
-		var straight := Physics.NARROW_SLOPE
-		var diagonal := Physics.NARROW_SLOPE * sqrt(2.0)
+		var straight := values.narrow_slope
+		var diagonal := straight * sqrt(2.0)
 		for z in range(area.position.y, area.end.y):
 			var row := (z - window.position.y) * width - window.position.x
 			for x in range(area.position.x, area.end.x):
@@ -368,7 +370,7 @@ class Cluster:
 		for n in range(0, 8, 2):
 			var step := NEIGHBOURS[n]
 			var drop := absf(height - _height(i + step.y * window.size.x + step.x))
-			if drop > Physics.NARROW_SLOPE * (1.0 if n < 4 else sqrt(2.0)):
+			if drop > values.narrow_slope * (1.0 if n < 4 else sqrt(2.0)):
 				loose[cell] = true
 				loose[cell + step] = true
 
@@ -419,7 +421,7 @@ class Cluster:
 		var piles := PackedInt32Array()
 		var weights := PackedFloat32Array()
 		var sum := 0.0
-		var outside := reach + Physics.rim_width(reach / cells_per_metre) * cells_per_metre
+		var outside := reach + values.rim_width_around(reach / cells_per_metre) * cells_per_metre
 		area = _around(center, outside)
 		_touch(area)
 		for z in range(area.position.y, area.end.y):
@@ -441,7 +443,7 @@ class Cluster:
 					continue
 				# The true edge lies between the last sample in contact and the next one.
 				var edge := minf(lerpf(edges[a], edges[b], mix) + 0.5, reach)
-				var width := Physics.rim_width(edge / cells_per_metre) * cells_per_metre
+				var width := values.rim_width_around(edge / cells_per_metre) * cells_per_metre
 				var t := (offset.length() - edge) / width
 				if t <= 0.0 or t >= 1.0:
 					continue
@@ -493,9 +495,9 @@ class Cluster:
 				elif k > crest and slope > after:
 					after = slope
 			ridge = maxf(ridge, minf(before, after))
-			if ridge >= Physics.NARROW_FULL:
+			if ridge >= values.narrow_full:
 				break
-		return lerpf(Physics.STABLE_SLOPE, Physics.NARROW_SLOPE, smoothstep(Physics.NARROW_START, Physics.NARROW_FULL, ridge))
+		return lerpf(values.stable_slope, values.narrow_slope, smoothstep(values.narrow_start, values.narrow_full, ridge))
 
 	## Slide snow that is too steep. Only cells near a recent change are examined.
 	func _settle() -> void:
@@ -509,6 +511,9 @@ class Cluster:
 		var jumps := PackedInt32Array()
 		for step in NEIGHBOURS:
 			jumps.append(step.y * window.size.x + step.x)
+		var narrow_slope := values.narrow_slope
+		var flow := values.flow
+		var slide_keep := values.slide_keep
 		var budget := BUDGET
 		var lowest := window.end
 		var highest := window.position
@@ -533,14 +538,14 @@ class Cluster:
 						continue
 					var length := 1.0 if n < 4 else sqrt(2.0)
 					# Snow over the limit is not there. It can only make this neighbour higher than the cell.
-					if height - other <= Physics.NARROW_SLOPE * length:
+					if height - other <= narrow_slope * length:
 						continue
 					if limit < 0.0:
 						limit = _slope_limit(i)
 					var excess := height - other - limit * length
 					if excess > REST:
-						moves[i] = moves.get(i, 0.0) - Physics.FLOW * excess
-						moves[j] = moves.get(j, 0.0) + Physics.FLOW * excess * Physics.SLIDE_KEEP
+						moves[i] = moves.get(i, 0.0) - flow * excess
+						moves[j] = moves.get(j, 0.0) + flow * excess * slide_keep
 			front = {}
 			for i in moves:
 				var moved := _cell(i)

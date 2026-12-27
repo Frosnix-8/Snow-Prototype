@@ -17,29 +17,31 @@ Run `snow/scenes/snow_experiment.tscn` with F6 in Snowballing using Forward+. Ar
 
 ## Physical snow
 
-`snow/physical_snow` (read at startup) decides whether snow moves after an edit. Off gives the previous behavior. The addon leaves it off, and Snowballing turns it on in its `project.godot`. All tuning values are in `scripts/snow_physics.gd`, shared by the atlas and the collision.
+`snow/physical_snow` (read at startup) decides whether snow moves after an edit. Off gives the previous behavior. The addon leaves it off, and Snowballing turns it on in its `project.godot`. All tuning values are in `scripts/snow_physics_values.gd`, a Resource that the atlas and the collision share. Its defaults are normal snow. What is the same for all snow is in `scripts/snow_physics.gd`.
 
 1. An edit presses the snow, as before.
-2. A share of the removed snow piles up in a rim around the edit. The rest is packed for good, so every edit that digs still loses volume. The rim takes `RIM_WIDTH` of the edit's radius and stays between `RIM_MIN_WIDTH` and `RIM_MAX_WIDTH`.
-3. Snow steeper than `STABLE_SLOPE` slides, and `SLIDE_KEEP` of it survives. Narrow walls only hold `NARROW_SLOPE`, so they crumble. A wall is narrow when the ground falls away steeply on both sides of its crest within one metre.
+2. A share of the removed snow piles up in a rim around the edit. The rest is packed for good, so every edit that digs still loses volume. The rim takes `rim_width` of the edit's radius and stays between `rim_min_width` and `rim_max_width`.
+3. Snow steeper than `stable_slope` slides, and `slide_keep` of it survives. Narrow walls only hold `narrow_slope`, so they crumble. A wall is narrow when the ground falls away steeply on both sides of its crest within one metre.
 
 | Source | Share piled up | Result on 1 m of snow |
 | --- | --- | --- |
-| Footprints, walking and crouched trails, kicks, ragdolls | `DISPLACED_SHARE` 0.45 | Low rims up to 0.1 m |
+| Footprints, walking and crouched trails, kicks, ragdolls | `displaced_share` 0.45 | Low rims up to 0.1 m |
 | Diggerball trench | 0.45 | Bare ground with 0.2 m banks |
-| Ball craters and hard landings (`dig_crater`) | `CRATER_SHARE` 0.3 | Rims of 0.2 m (Snowball) to 0.4 m (Birdball, Snowcannon), 0.55 m for the hardest landing |
+| Ball craters and hard landings (`dig_crater`) | `crater_share` 0.3 | Rims of 0.2 m (Snowball) to 0.4 m (Birdball, Snowcannon), 0.55 m for the hardest landing |
 | Blizzardball crater | 0.3 | Digs at most to 1 m above the ground, so only deeper snow gets a crater |
 | Scoop | 0 | No rim, because the player takes the snow. Steep edges still slide |
 | Stormball, Blizzardball cloud | Adds snow | Mounds, which slide where they are too steep |
 | Blizzard weather, wind drifts | None | Even rise. Drifts only settle where an edit touches them |
 
-Pass the optional `displaced` share to a stamp function to change one source.
+Pass the optional `displaced` share to a stamp function to change one source. 0 means no rim. `SNOW_SHARE`, the default, takes `displaced_share` of the current values when the edit runs. No share gets above `MAX_SHARE`.
+
+**Other kinds of snow.** `SnowSurfaceManager.set_physics_values(values)` swaps the whole set, and null brings normal snow back. Call it right before a reset of the snow, never on snow that lies: that would start to slide by other rules, at another moment on every peer. All peers need the same values. Work that already runs on a worker keeps the set it started with. `checked()` corrects values that would break the rules: `narrow_slope` never exceeds `stable_slope`, because both sides use it to skip snow that rests, and `flow` stays at 0.125 or less, or slides would overshoot.
 
 - **Atlas:** `snow-stamp.glsl` records what it pressed, `snow-rim.glsl` piles it up and `snow-settle.glsl` slides it at `PHYSICS_RATE`. Tiles stop as soon as their snow rests, or `SETTLE_SECONDS` after the last nearby edit. To notice rest, the manager reads the small motion buffer (one number per tile) asynchronously every `REST_CHECK` steps. The atlas itself is never read back.
 - **Collision:** `snow_chunk_batch.gd` groups touching edits into a `Cluster` and does the same on workers with the 0.25 m grid, until nothing moves.
-- **Agreement:** the two are computed separately and can differ. The test allows for it and prints the difference, usually under 0.1 m RMS and up to 0.23 m at single samples. Keep the rules equal on both sides.
+- **Agreement:** the two are computed separately and can differ. The test allows for it and prints the difference, usually under 0.1 m RMS and up to 0.23 m at single samples. Steeper slopes and higher rims raise it, because the collision has the coarser grid. Keep the rules equal on both sides.
 
-Run `snow/scenes/snow_physics_test.tscn` in a window. `-- part=checks`, `sources`, `cost` or `pictures out=/tmp` runs one part. `sources` covers every row above at its real size. Every part turns physical snow on itself, whatever the project setting says.
+Run `snow/scenes/snow_physics_test.tscn` in a window. `-- part=checks`, `sources`, `values`, `cost` or `pictures out=/tmp` runs one part. `sources` covers every row above at its real size. `values` runs thin and broad walls, a crater and a trail with other sets of values, and with normal snow before and after them. A game can extend the script and override `_value_sets` to test its own. Every part turns physical snow on itself, whatever the project setting says.
 
 `SnowSurfaceManager.set_physical(enabled)` switches while the game runs, for comparisons. Every peer needs the same value, so leave it alone in a real match. In Snowballing, `tests/snow_practice.tscn` uses it to compare both kinds of snow during a bot match.
 

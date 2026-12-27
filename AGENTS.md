@@ -4,6 +4,7 @@ The snow of Snowballing, in a repository of its own. Read [README.md](README.md)
 
 - Game code names only `SnowSurface`. `snow_map.gd` and `snow_drifts.gd` also run in SnowRoller, which has no snow system, so they must not name `SnowSurface` or a snow manager.
 - The atlas on the graphics card and the collision apply the same rules separately. Change both, then run `snow_physics_test.tscn`, `snow_limit_test.tscn` and `snow_slope_test.tscn` of `snow/scenes/`.
+- The tuning values of physical snow are a Resource, `snow_physics_values.gd`. Read them from `current` in `snow_physics.gd` on the main thread. Workers get the set of their batch, because a game can swap it between rounds. Test with `snow_physics_test.tscn -- part=values`.
 - Push constants have the exact size that the shader declares, in multiples of 16 bytes.
 
 ## Maximum depth

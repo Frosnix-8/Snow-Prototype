@@ -36,7 +36,7 @@ layout(binding = 3, std430) restrict readonly buffer Pressed { uint pressed[]; }
 // Bin index of every atlas tile, or -1.
 layout(binding = 4, std430) restrict readonly buffer TileTable { int table[]; };
 
-// Keep the order and size in sync with SnowComputeManager._apply_pending_stamps. Values come from snow_physics.gd.
+// Keep the order and size in sync with SnowComputeManager._apply_pending_stamps. Values come from snow_physics_values.gd.
 layout(push_constant) uniform Params {
 	float offset;
 	float rim_width; // relative to the pressed radius
@@ -48,7 +48,7 @@ layout(push_constant) uniform Params {
 	float unused_c;
 } params;
 
-// Width of the rim in metres for a pressed radius in metres. Same rule as rim_width in snow_physics.gd.
+// Width of the rim in metres for a pressed radius in metres. Same rule as rim_width_around in snow_physics_values.gd.
 float rim_width(float radius) {
 	return clamp(params.rim_width * radius, params.rim_min_width, params.rim_max_width);
 }

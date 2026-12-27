@@ -89,8 +89,9 @@ func _exit_tree() -> void:
 @abstract func stamp_trail(world_position: Vector3, contact_height := NO_CONTACT_HEIGHT, visual_only := false, deep := false) -> void
 
 ## Press snow down until its surface meets [param height], a world-space Y. Snow already lower is untouched.
-## [param displaced] is the share of the removed snow that piles up around the stamp. Pass 0 when the snow is taken away.
-@abstract func compress_to_height(world_position: Vector3, height: float, diameter: float, mode := StampMode.BOTH, displaced := Physics.DISPLACED_SHARE) -> void
+## [param displaced] is the share of the removed snow that piles up around the stamp. Leave it out for the share of the
+## snow in play, and pass 0 when the snow is taken away.
+@abstract func compress_to_height(world_position: Vector3, height: float, diameter: float, mode := StampMode.BOTH, displaced := Physics.SNOW_SHARE) -> void
 
 ## Press one piece of a path that is dug in many overlapping stamps, like the tunnel of a Diggerball. The same as
 ## [method compress_to_height], but physical snow beside the path starts to slide only once the digging has paused.
@@ -98,7 +99,7 @@ func dig_path(world_position: Vector3, height: float, diameter: float) -> void:
 	compress_to_height(world_position, height, diameter)
 
 ## Press snow down to a normalized depth, whatever the height of [param world_position].
-@abstract func compress_by_depth(world_position: Vector3, depth: float, diameter: float, mode := StampMode.BOTH, displaced := Physics.DISPLACED_SHARE) -> void
+@abstract func compress_by_depth(world_position: Vector3, depth: float, diameter: float, mode := StampMode.BOTH, displaced := Physics.SNOW_SHARE) -> void
 
 ## Blast a crater. [param depth] is normalized, or the world-space Y of the crater floor with [param depth_is_height].
 ## [param raised] is for a crater that comes late: metres of snow from [method add_snow] that should lie on its floor, but

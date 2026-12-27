@@ -321,7 +321,7 @@ func _dig_each(point: Vector3, _fields: Array) -> void:
 	for field in SnowSurfaceManager.get_surfaces_in_radius(point, PATH_WIDTH * 0.5):
 		var low := point.y - PATH_WIDTH * 0.5 - field.position.y
 		field._stamp_here(point, PATH_WIDTH, clampf(1.0 - low / SnowSurface.SNOW_MAX_HEIGHT, 0.0, 1.0), SnowSurface.StampMode.BOTH, false,
-				field.Physics.DISPLACED_SHARE, 0.0, true)
+				field.Physics.current.displaced_share, 0.0, true)
 
 #endregion
 #region Cost

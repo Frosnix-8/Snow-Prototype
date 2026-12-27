@@ -452,7 +452,7 @@ func _start_cluster_workers() -> void:
 		if edit.has(&"snowfall"):
 			continue
 		var stamp: Vector4 = edit.stamp
-		var reach := stamp.z + Physics.rim_width(stamp.z * spacing) / spacing + Batch.Cluster.PAD
+		var reach := stamp.z + Physics.current.rim_width_around(stamp.z * spacing) / spacing + Batch.Cluster.PAD
 		var first := Vector2i((Vector2(stamp.x, stamp.y) - Vector2.ONE * reach).floor())
 		var last := Vector2i((Vector2(stamp.x, stamp.y) + Vector2.ONE * reach).ceil())
 		var area := Rect2i(first, last - first).intersection(field)
@@ -470,6 +470,7 @@ func _start_cluster_workers() -> void:
 			fresh.grid = (cells + Vector2i.ONE * (chunk_cells - 1)) / chunk_cells
 			fresh.cells_per_metre = 1.0 / spacing
 			fresh.ceiling = SNOW_MAX_HEIGHT / spacing
+			fresh.values = Physics.current
 			clusters[root] = fresh
 			batch.clusters.append(fresh)
 		var copy := chunks[key].snapshot()

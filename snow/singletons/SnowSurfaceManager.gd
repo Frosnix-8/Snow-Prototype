@@ -54,6 +54,14 @@ func set_physical(enabled: bool) -> void:
 	for surface in surfaces:
 		surface.physical = enabled
 
+## Swap the values of physical snow on the atlas and in the collision, or go back to normal snow with null. Call it right
+## before one of the resets below, never while a match runs: snow that already lies would start to slide by other rules, at
+## another moment on every peer. Workers in flight keep the values they started with.
+func set_physics_values(values: SnowPhysicsValues = null) -> void:
+	Physics.current = SnowPhysicsValues.new() if values == null else values.checked()
+	SnowComputeManager.settling.clear()
+	SnowComputeManager.waiting_tiles.clear()
+
 ## Discard every edit and level all snow at [param height], from 0 (bare ground) to 1 (full snow).
 func reset_all_snow(height: float = 1.0) -> void:
 	if debug_print:

@@ -39,7 +39,7 @@ shared float heights[64];
 shared uint loose[16];
 shared uint ridges[16];
 
-// Keep the order and size in sync with SnowComputeManager._settle_snow. Values come from snow_physics.gd.
+// Keep the order and size in sync with SnowComputeManager._settle_snow. Values come from snow_physics_values.gd.
 layout(push_constant) uniform Params {
 	float offset;
 	float stride; // metres
