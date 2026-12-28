@@ -56,7 +56,7 @@ func dig_path(world_position: Vector3, height: float, diameter: float) -> void:
 
 ## Press the print of a foot. See [method SnowSurface.press_footprint]. The visible snow gets the usual round stamp.
 func press_footprint(world_position: Vector3, sole_height: float, diameter: float) -> void:
-	_compress_to_height(world_position, sole_height, diameter, StampMode.BOTH, 1.0, Physics.SNOW_SHARE, 0.0, false, true)
+	_compress_to_height(world_position, sole_height, diameter, StampMode.BOTH, 1.0, Physics.SNOW_SHARE, 0.0, false, SnowSurface.even_footprints)
 
 ## Press snow down to a normalized depth. The visible snow and the collision receive the same stamp.
 ## [param displaced] is the share of the removed snow that piles up around it. [param lift] raises the floor of the stamp

@@ -45,6 +45,9 @@ static var surface_detail := SurfaceDetail.FINE
 ## look the same. The graphics menu sets it from Experimental Optimizations, because outlines become coarser. CLASSIC
 ## ignores it.
 static var reduced_detail := false
+## False presses footprints into the collision with the round stamp again, so their depth depends on where they fall.
+## Experimental, kept for comparison. See [method press_footprint].
+static var even_footprints := true
 
 @export_category("Start")
 ## File of the painted snow, a [SnowMap], that a match starts with. The random wind drifts of the match lie over it, as
