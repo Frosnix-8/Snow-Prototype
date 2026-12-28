@@ -335,9 +335,10 @@ func _reset_chunk(chunk: Batch.Chunk, value: float, samples: PackedFloat32Array)
 ## [param displaced] is the share of the removed snow that piles up around the stamp, for physical snow.
 ## [param lift] raises the floor of the stamp, as a share of the full height.
 ## [param waits] keeps the snow around the stamp from sliding until the path that it belongs to is dug.
+## [param footprint] makes the stamp as deep wherever it falls between the height points, see snow_footprint.gd.
 ## Returns the touched sample bounds. A negative size means nothing was queued.
 func queue_collision_stamp(local_uv: Vector2, diameter: float, depth: float, add := false, displaced := 0.0, lift := 0.0,
-		waits := false) -> Rect2i:
+		waits := false, footprint := false) -> Rect2i:
 	var empty := Rect2i(0, 0, -1, -1)
 	if allocation_failed or no_collision or diameter <= 0 or depth <= 0:
 		return empty
@@ -345,14 +346,16 @@ func queue_collision_stamp(local_uv: Vector2, diameter: float, depth: float, add
 	_queue_snowfall()
 	var center := local_uv * Vector2(cells)
 	var reach := diameter * 0.5 / spacing
-	var first := Vector2i((center - Vector2.ONE * reach).ceil()).max(Vector2i.ZERO)
-	var last := Vector2i((center + Vector2.ONE * reach).floor()).min(cells)
+	var half_width := Batch.Footprint.half_width_of(reach) if footprint else reach
+	var first := Vector2i((center - Vector2.ONE * half_width).ceil()).max(Vector2i.ZERO)
+	var last := Vector2i((center + Vector2.ONE * half_width).floor()).min(cells)
 	if first.x > last.x or first.y > last.y:
 		return empty
 	var bounds := Rect2i(first, last - first)
 	# The sign of the last component tells the worker whether to add or compress.
 	var stamp := Vector4(center.x, center.y, reach, -depth if add else depth)
-	queued_edits.append({&"stamp": stamp, &"bounds": bounds, &"displaced": displaced, &"lift": lift, &"waits": waits})
+	queued_edits.append({&"stamp": stamp, &"bounds": bounds, &"displaced": displaced, &"lift": lift, &"waits": waits,
+			&"footprint": footprint})
 	if waits:
 		path_pause = 0.0
 	return bounds
@@ -397,6 +400,7 @@ func _start_chunk_workers() -> void:
 			for active_chunk in batch.work:
 				active_chunk.events.append(operation)
 				active_chunk.lifts.append(0.0)
+				active_chunk.prints.append(0)
 			continue
 		var bounds: Rect2i = edit.bounds
 		var first := _first_chunk(bounds)
@@ -412,6 +416,7 @@ func _start_chunk_workers() -> void:
 					batch.work.append(copy)
 				inputs[key].events.append(operation)
 				inputs[key].lifts.append(edit.lift)
+				inputs[key].prints.append(int(edit.footprint))
 	if snowfall > 0.0:
 		for key in chunks:
 			if not inputs.has(key) and chunks[key].refillable:
@@ -490,12 +495,14 @@ func _start_cluster_workers() -> void:
 				cluster.shares.append(0.0)
 				cluster.lifts.append(0.0)
 				cluster.waits.append(0)
+				cluster.prints.append(0)
 		else:
 			var cluster := clusters[_find_root(stamp_chunks[i], parents)]
 			cluster.events.append(operation)
 			cluster.shares.append(queued_edits[i].displaced)
 			cluster.lifts.append(queued_edits[i].lift)
 			cluster.waits.append(int(queued_edits[i].waits))
+			cluster.prints.append(int(queued_edits[i].footprint))
 	if snowfall > 0.0:
 		for key in chunks:
 			if not parents.has(key) and chunks[key].refillable:

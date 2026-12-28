@@ -3,6 +3,8 @@ extends RefCounted
 ## Each worker owns one snapshot. Share starting terrain read-only and apply edits in event
 ## order.
 
+const Footprint = preload("snow_footprint.gd")
+
 ## A frozen list of independent height chunks. No scene objects enter the pool.
 
 ## One physics shape's samples in local units, including repeated edge vertices.
@@ -31,6 +33,8 @@ class Chunk:
 	var events: Array[Vector4] = []
 	## For each event, how far the floor of the stamp is raised, as a share of [member ceiling].
 	var lifts := PackedFloat32Array()
+	## For each event, 1 when it is a footprint, see snow_footprint.gd.
+	var prints := PackedByteArray()
 	## True when weather may change the chunk or an upload is required, respectively.
 	var refillable := false
 	var changed := false
@@ -57,6 +61,7 @@ class Chunk:
 		refillable = compression > 0.0
 		events.clear()
 		lifts.clear()
+		prints.clear()
 		if not limits.is_empty():
 			terrain.resize(limits.size())
 			terrain.fill(baseline)
@@ -150,6 +155,23 @@ class Chunk:
 					changed = true
 					refillable = true
 
+	## Lower the snow under a footprint. [param event] and [param lift] are those of [method stamp].
+	func press_print(event: Vector4, lift: float) -> void:
+		var footprint := Footprint.new(event, ceiling, lift * ceiling)
+		var first := interior.position.max(Vector2i((footprint.center - Vector2.ONE * footprint.half_width).ceil()))
+		var end := interior.end.min(Vector2i((footprint.center + Vector2.ONE * footprint.half_width).floor()) + Vector2i.ONE)
+		for z in range(first.y, end.y):
+			var row := (z - origin.y) * size.x - origin.x
+			for x in range(first.x, end.x):
+				var i := row + x
+				var stored: float = edits.get(i, baseline if terrain.is_empty() else terrain[i])
+				var old := minf(ceiling if limits.is_empty() else limits[i], stored + snowfall)
+				var height := footprint.press(old, footprint.weight(x, z))
+				if height != old:
+					edits[i] = height - snowfall
+					changed = true
+					refillable = true
+
 ## Each index is scheduled exactly once and owns its chunk until the group joins.
 var work: Array[Chunk] = []
 
@@ -161,10 +183,13 @@ func run(index: int) -> void:
 		var event := chunk.events[i]
 		if event.z == 0.0:
 			chunk.snow(event.w)
+		elif chunk.prints[i]:
+			chunk.press_print(event, chunk.lifts[i])
 		else:
 			chunk.stamp(event, chunk.lifts[i])
 	chunk.events.clear()
 	chunk.lifts.clear()
+	chunk.prints.clear()
 
 
 ## A group of neighbouring chunks that one worker edits as a single grid, so that snow can cross their borders.
@@ -188,12 +213,13 @@ class Cluster:
 
 	## Snapshots owned by this worker, by chunk coordinates.
 	var chunks: Dictionary[Vector2i, Chunk] = {}
-	## Ordered events in the format of [member Chunk.events], with the displaced share and the lift of each, and 1 for those
-	## whose snow must not slide yet.
+	## Ordered events in the format of [member Chunk.events], with the displaced share and the lift of each, 1 for those
+	## whose snow must not slide yet, and 1 for footprints.
 	var events: Array[Vector4] = []
 	var shares := PackedFloat32Array()
 	var lifts := PackedFloat32Array()
 	var waits := PackedByteArray()
+	var prints := PackedByteArray()
 	## Cells that may slide in this batch.
 	var loose: Dictionary[Vector2i, bool] = {}
 	## Cells left for the next batch, grouped by the chunks they need. Each key is an inclusive first and last chunk.
@@ -237,7 +263,7 @@ class Cluster:
 			elif event.w < 0.0:
 				_add(event)
 			else:
-				_press(event, shares[i], lifts[i] * ceiling)
+				_press(event, shares[i], lifts[i] * ceiling, prints[i] == 1)
 		loose = ready
 		_settle()
 		for cell in path:
@@ -375,8 +401,8 @@ class Cluster:
 				loose[cell + step] = true
 
 	## Lower the snow, then pile a share of it up outside, sector by sector. [param lift] raises the floor of the stamp,
-	## in cells.
-	func _press(event: Vector4, share: float, lift: float) -> void:
+	## in cells. A footprint lowers the snow as described in snow_footprint.gd.
+	func _press(event: Vector4, share: float, lift: float, is_print: bool) -> void:
 		var center := Vector2(event.x, event.y)
 		var reach := event.z
 		var strength := event.w * ceiling
@@ -389,12 +415,30 @@ class Cluster:
 		var total := 0.0
 		var contact := PackedByteArray()
 		contact.resize(heights.size())
+		var footprint: Footprint = null
+		if is_print:
+			footprint = Footprint.new(event, ceiling, lift)
+			# Always the same edge, so that the rim does not depend on the place either.
+			edges[0] = reach
 		var area := _around(center, reach + 1.0)
 		for z in range(area.position.y, area.end.y):
 			var row := (z - window.position.y) * window.size.x - window.position.x
 			var dz := z - center.y
 			for x in range(area.position.x, area.end.x):
 				var i := row + x
+				if is_print:
+					var part := footprint.weight(x, z)
+					if part <= 0.0 or is_nan(heights[i]):
+						continue
+					contact[i] = 1
+					var before := minf(heights[i] + fallen, limits[i])
+					var after := footprint.press(before, part)
+					if after < before:
+						heights[i] = after - fallen
+						touched[i] = 1
+						removed[0] += before - after
+						total += before - after
+					continue
 				var dx := x - center.x
 				var distance := sqrt(dx * dx + dz * dz)
 				if distance >= reach or is_nan(heights[i]):

@@ -54,12 +54,17 @@ func dig_path(world_position: Vector3, height: float, diameter: float) -> void:
 		return
 	_compress_to_height(world_position, height, diameter, StampMode.BOTH, 1.0, Physics.SNOW_SHARE, 0.0, true)
 
+## Press the print of a foot. See [method SnowSurface.press_footprint]. The visible snow gets the usual round stamp.
+func press_footprint(world_position: Vector3, sole_height: float, diameter: float) -> void:
+	_compress_to_height(world_position, sole_height, diameter, StampMode.BOTH, 1.0, Physics.SNOW_SHARE, 0.0, false, true)
+
 ## Press snow down to a normalized depth. The visible snow and the collision receive the same stamp.
 ## [param displaced] is the share of the removed snow that piles up around it. [param lift] raises the floor of the stamp
 ## by a normalized height, see [method dig_crater]. [param waits] is for paths, see [method dig_path].
+## [param footprint] is for feet, see [method press_footprint].
 func compress_by_depth(world_position: Vector3, depth: float, diameter: float, mode := StampMode.BOTH,
-		displaced := Physics.SNOW_SHARE, lift := 0.0, waits := false) -> void:
-	_spread_stamp(world_position, diameter, depth, mode, false, Physics.usable_share(displaced), lift, waits)
+		displaced := Physics.SNOW_SHARE, lift := 0.0, waits := false, footprint := false) -> void:
+	_spread_stamp(world_position, diameter, depth, mode, false, Physics.usable_share(displaced), lift, waits, footprint)
 
 ## Blast a crater. A normalized depth is measured down from [param world_position] and also caps the compression.
 ## Each peer digs its own copy of the crater, so this never applies the limits meant for stamps sent by others.
@@ -89,13 +94,13 @@ func added_height(rate: float, seconds: float, distance: float, diameter: float)
 ## of physical snow does not double, because every field piles up only what it lost itself.[br]
 ## Fields are stamped through [method _stamp_here], which never spreads.
 func _spread_stamp(world_position: Vector3, diameter: float, depth: float, mode: StampMode, add: bool, displaced: float, lift: float,
-		waits := false) -> void:
-	_stamp_here(world_position, diameter, depth, mode, add, displaced, lift, waits)
+		waits := false, footprint := false) -> void:
+	_stamp_here(world_position, diameter, depth, mode, add, displaced, lift, waits, footprint)
 	if SnowSurfaceManager.surfaces.size() < 2:
 		return
 	for other in SnowSurfaceManager.surfaces:
 		if shares_edit_with(other, world_position, diameter):
-			other._stamp_here(world_position, diameter, depth, mode, add, displaced, lift, waits)
+			other._stamp_here(world_position, diameter, depth, mode, add, displaced, lift, waits, footprint)
 
 ## Whether [method _spread_stamp] hands an edit of this field on to [param other]. The place may lie outside this field.
 func shares_edit_with(other: SnowSurface, world_position: Vector3, diameter: float) -> bool:
@@ -104,12 +109,12 @@ func shares_edit_with(other: SnowSurface, world_position: Vector3, diameter: flo
 
 ## Stamp this field alone, on the atlas and in the collision with the same numbers.
 func _stamp_here(world_position: Vector3, diameter: float, depth: float, mode: StampMode, add: bool, displaced: float, lift: float,
-		waits := false) -> void:
+		waits := false, footprint := false) -> void:
 	var uv := world_to_surface_uv(world_position)
 	if mode != StampMode.COLLISION:
 		stamp_visual(uv, diameter, depth, add, displaced, lift, waits)
 	if mode != StampMode.VISUAL:
-		queue_collision_stamp(uv, diameter, depth, add, displaced, lift, waits)
+		queue_collision_stamp(uv, diameter, depth, add, displaced, lift, waits, footprint)
 
 ## World height in metres of the plane that this field lies on, straight above or below a place. Fields are compared by
 ## this and not by their positions, which say nothing about a tilted field.
@@ -148,10 +153,10 @@ func _stamp_contact(world_position: Vector3, contact_height: float, clearance: f
 
 ## Turn a world-space height into a depth below full snow, then stamp it. Heights above the snow do nothing.
 func _compress_to_height(world_position: Vector3, height: float, diameter: float, mode := StampMode.BOTH, max_depth := 1.0,
-		displaced := Physics.SNOW_SHARE, lift := 0.0, waits := false) -> void:
+		displaced := Physics.SNOW_SHARE, lift := 0.0, waits := false, footprint := false) -> void:
 	var local_height := to_snow(Vector3(world_position.x, height, world_position.z)).y
 	var depth := clampf(1.0 - local_height / SNOW_MAX_HEIGHT, 0.0, max_depth)
 	if depth > 0.0:
-		compress_by_depth(world_position, depth, diameter, mode, displaced, lift, waits)
+		compress_by_depth(world_position, depth, diameter, mode, displaced, lift, waits, footprint)
 
 #endregion

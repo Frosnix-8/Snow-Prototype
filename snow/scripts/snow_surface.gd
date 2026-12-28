@@ -98,6 +98,11 @@ func _exit_tree() -> void:
 func dig_path(world_position: Vector3, height: float, diameter: float) -> void:
 	compress_to_height(world_position, height, diameter)
 
+## Press the print of a foot down to its sole, whose world height is [param sole_height]. The same as
+## [method compress_to_height], but the collision gets the same depth wherever the foot comes down.
+func press_footprint(world_position: Vector3, sole_height: float, diameter: float) -> void:
+	compress_to_height(world_position, sole_height, diameter)
+
 ## Press snow down to a normalized depth, whatever the height of [param world_position].
 @abstract func compress_by_depth(world_position: Vector3, depth: float, diameter: float, mode := StampMode.BOTH, displaced := Physics.SNOW_SHARE) -> void
 
